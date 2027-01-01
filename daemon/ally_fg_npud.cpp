@@ -69,7 +69,7 @@ inline uint16_t f32_to_f16(float v) {
     if (new_exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
     if (new_exp <= 0) {
         if (new_exp < -10) return sign;
-        uint32_t m = (mant | 0x00800000u) >> (14 - new_exp);
+        uint32_t m = (mant | 0x00800000u) >> (13 - new_exp);
         return static_cast<uint16_t>(sign | ((m + 1u) >> 1));
     }
     uint32_t rounded = mant + 0x00001000u;
@@ -225,6 +225,13 @@ public:
     }
 
     bool is_loaded() const { return xv_loaded_ || sr_loaded_ || omni_loaded_; }
+    bool xv_loaded() const { return xv_loaded_; }
+    uint32_t loaded_models_mask() const {
+        return (xv_loaded_ ? allyfg::LOADED_VFI : 0u)
+             | (sr_loaded_ ? allyfg::LOADED_TSR : 0u)
+             | (omni_loaded_ ? allyfg::LOADED_OMNI : 0u)
+             | (concurrent_sr_vfi_unsupported_ ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
+    }
     bool concurrent_sr_vfi_unsupported() const { return concurrent_sr_vfi_unsupported_; }
     uint32_t active_model_id() const { return active_model_; }
 
@@ -293,6 +300,9 @@ public:
         }
         so.AppendExecutionProvider_V2(*env_, npu_devs_, opts);
 
+        if (concurrent_sr_vfi_unsupported_ && sr_loaded_) {
+            unload_sr();
+        }
         try {
             sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
         } catch (const std::exception&) {
@@ -360,6 +370,12 @@ public:
         }
         so.AppendExecutionProvider_V2(*env_, npu_devs_, opts);
 
+        if (omni_loaded_) {
+            unload_omni();
+        }
+        if (concurrent_sr_vfi_unsupported_ && xv_loaded_) {
+            unload_xdna();
+        }
         try {
             sess_sr_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
         } catch (const std::exception&) {
@@ -503,6 +519,11 @@ public:
         static_streak_ = 0;
         prev_gen_ = 0;
         prev_frame_id_ = 0;
+        vfi_owner_ = 0;
+    }
+
+    void reset_vfi_ring_if_owner(uint64_t client_key) {
+        if (vfi_owner_ == 0 || vfi_owner_ == client_key) reset_vfi_ring();
     }
 
     void reset_omni_ring() {
@@ -510,13 +531,23 @@ public:
         omni_static_streak_ = 0;
         omni_prev_gen_ = 0;
         omni_prev_frame_id_ = 0;
+        omni_owner_ = 0;
         std::fill(omni_state_.begin(), omni_state_.end(), static_cast<int8_t>(0));
+    }
+
+    void reset_omni_ring_if_owner(uint64_t client_key) {
+        if (omni_owner_ == 0 || omni_owner_ == client_key) reset_omni_ring();
     }
 
     void reset_sr_ring() {
         sr_primed_ = false;
         sr_prev_gen_ = 0;
+        sr_owner_ = 0;
         std::fill(sr_state_.begin(), sr_state_.end(), static_cast<int8_t>(0));
+    }
+
+    void reset_sr_ring_if_owner(uint64_t client_key) {
+        if (sr_owner_ == 0 || sr_owner_ == client_key) reset_sr_ring();
     }
 
     void reset_ring() {
@@ -558,6 +589,7 @@ public:
 
         ensure_omni_loaded();
         active_model_ = allyfg::MODEL_XDNA_OMNI;
+        omni_owner_ = client_key;
 
         auto t_total = Clock::now();
         const uint64_t scoped_gen = (client_key << 24) ^ sr_slot.gen ^ 0x4F4D4E49ULL;
@@ -784,6 +816,7 @@ public:
             return;
         }
         ensure_sr_loaded();
+        sr_owner_ = client_key;
 
         auto t_total = Clock::now();
         const uint64_t scoped_gen = (client_key << 24) ^ slot.gen ^ 0x54535231ULL;
@@ -1024,13 +1057,14 @@ private:
         const uint32_t in_w = slot.in_w ? slot.in_w : allyfg::XV_ENC_W;
         const uint32_t in_h = slot.in_h ? slot.in_h : allyfg::XV_ENC_H;
         if (in_w == 0 || in_h == 0 ||
-            static_cast<uint64_t>(in_w) * static_cast<uint64_t>(in_h) * 4ULL > allyfg::MAX_IN_BYTES) {
+            static_cast<uint64_t>(in_w) * static_cast<uint64_t>(in_h) > allyfg::MAX_IN_BYTES / 4ULL) {
             slot.status = 1;
             return;
         }
 
         ensure_xdna_loaded();
         active_model_ = allyfg::MODEL_XDNA_VFI;
+        vfi_owner_ = client_key;
 
         const uint64_t scoped_gen = (client_key << 24) ^ slot.gen ^ 0x58444E41ULL;
         if (scoped_gen != prev_gen_) {
@@ -1038,7 +1072,11 @@ private:
             static_streak_ = 0;
             prev_gen_ = scoped_gen;
             prev_frame_id_ = 0;
-        } else if (primed_ >= 1 && slot.seq <= prev_frame_id_) {
+        } else if (primed_ >= 1 && slot.seq < prev_frame_id_) {
+            primed_ = 0;
+            static_streak_ = 0;
+            prev_frame_id_ = 0;
+        } else if (primed_ >= 1 && slot.seq == prev_frame_id_) {
             return;
         }
 
@@ -1246,6 +1284,9 @@ private:
     uint32_t static_streak_ = 0;
     uint64_t prev_gen_ = 0;
     uint64_t prev_frame_id_ = 0;
+    uint64_t vfi_owner_ = 0;
+    uint64_t sr_owner_ = 0;
+    uint64_t omni_owner_ = 0;
 };
 
 // =========================================================================
@@ -1287,20 +1328,35 @@ std::string json_escape(const std::string& s) {
         } else if (c >= 0x20 && c < 0x7F) {
             o.push_back(static_cast<char>(c));
             ++i;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < n && (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 && c >= 0xC2) {
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n && c >= 0xC2 && c <= 0xDF &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80) {
             o.append(s, i, 2);
             i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < n &&
-                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
-                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80) {
-            o.append(s, i, 3);
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && c <= 0xF4 &&
-                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
-                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80 &&
-                   (static_cast<unsigned char>(s[i + 3]) & 0xC0) == 0x80) {
-            o.append(s, i, 4);
-            i += 4;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            bool valid_b1 = (c == 0xE0) ? (b1 >= 0xA0 && b1 <= 0xBF)
+                          : (c == 0xED) ? (b1 >= 0x80 && b1 <= 0x9F)
+                          : ((b1 & 0xC0) == 0x80);
+            if (valid_b1 && (b2 & 0xC0) == 0x80) {
+                o.append(s, i, 3);
+                i += 3;
+            } else {
+                ++i;
+            }
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && c <= 0xF4) {
+            unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            bool valid_b1 = (c == 0xF0) ? (b1 >= 0x90 && b1 <= 0xBF)
+                          : (c == 0xF4) ? (b1 >= 0x80 && b1 <= 0x8F)
+                          : ((b1 & 0xC0) == 0x80);
+            if (valid_b1 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+                o.append(s, i, 4);
+                i += 4;
+            } else {
+                ++i;
+            }
         } else {
             // Strip control bytes (0x00-0x1F, 0x7F) and invalid UTF-8 bytes
             ++i;
@@ -1485,6 +1541,22 @@ int main(int argc, char** argv) {
     std::string ep_lib      = runtime_dir + "/lib/libonnxruntime_vitisai_ep.so";
 
     setenv("XILINX_XRT", runtime_dir.c_str(), 1);
+
+    // Raise soft RLIMIT_MEMLOCK to hard limit before --bench OR daemon mode so amdxdna BO mmap succeeds
+    {
+        struct rlimit rl{};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+            if (rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                setrlimit(RLIMIT_MEMLOCK, &rl);
+            }
+            if (!bench_mode) {
+                std::fprintf(stderr, "[ally-fg-npud] RLIMIT_MEMLOCK soft=%llu hard=%llu\n",
+                             static_cast<unsigned long long>(rl.rlim_cur),
+                             static_cast<unsigned long long>(rl.rlim_max));
+            }
+        }
+    }
 
     std::unique_ptr<NpuEngine> engine_ptr;
     try {
@@ -1690,19 +1762,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    {
-        struct rlimit rl{};
-        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
-            if (rl.rlim_cur < rl.rlim_max) {
-                rl.rlim_cur = rl.rlim_max;
-                setrlimit(RLIMIT_MEMLOCK, &rl);
-            }
-            std::fprintf(stderr, "[ally-fg-npud] RLIMIT_MEMLOCK soft=%llu hard=%llu\n",
-                         static_cast<unsigned long long>(rl.rlim_cur),
-                         static_cast<unsigned long long>(rl.rlim_max));
-        }
-    }
-
     Telemetry tel;
     tel.model = "xdna_vfi";
     tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
@@ -1729,12 +1788,26 @@ int main(int argc, char** argv) {
     std::vector<std::unique_ptr<ClientConn>> clients;
     uint64_t next_conn_id = 1;
     uint64_t active_conn_id = 0;
+    uint64_t fg_conn_id = 0;
     auto last_npu_work = Clock::now();
     auto last_stats_write = Clock::now();
+    Clock::time_point sr_err_until{};
+    Clock::time_point fg_err_until{};
     float ema_npu_ms = 0.0f;
     float ema_cpu_ms = 0.0f;
     float ema_sr_npu_ms = 0.0f;
     float ema_sr_cpu_ms = 0.0f;
+
+    auto sync_loaded_models_mask = [&](uint32_t mask) {
+        for (const auto& cl : clients) {
+            if (cl && cl->shm) {
+                __atomic_store_n(&cl->shm->loaded_models, mask, __ATOMIC_RELEASE);
+            }
+        }
+    };
+    auto sync_loaded_models = [&]() {
+        sync_loaded_models_mask(engine.loaded_models_mask());
+    };
 
     auto reset_telemetry_idle = [&]() {
         tel.state = "idle";
@@ -1752,7 +1825,9 @@ int main(int argc, char** argv) {
         tel.cpu_glue_ms = 0.0f;
         tel.sr_npu_ms = 0.0f;
         tel.sr_cpu_ms = 0.0f;
+        tel.last_error.clear();
         active_conn_id = 0;
+        fg_conn_id = 0;
     };
 
     while (!g_stop.load(std::memory_order_relaxed)) {
@@ -1800,7 +1875,9 @@ int main(int argc, char** argv) {
                         if (ptr != MAP_FAILED) {
                             auto* reg = static_cast<allyfg::ShmRegion*>(ptr);
                             if (reg->magic == allyfg::IPC_MAGIC && reg->version == allyfg::IPC_VERSION) {
-                                reg->has_sr_model = (engine.has_sr_model() || engine.has_omni_model()) ? 1u : 0u;
+                                reg->has_sr_model = (engine.has_sr_model() ? allyfg::CAP_SR_TSR : 0u)
+                                                  | (engine.has_omni_model() ? allyfg::CAP_SR_OMNI : 0u);
+                                __atomic_store_n(&reg->loaded_models, engine.loaded_models_mask(), __ATOMIC_RELEASE);
                                 char name_buf[sizeof(reg->app_name)] = {};
                                 std::memcpy(name_buf, reg->app_name, sizeof(name_buf));
                                 name_buf[sizeof(name_buf) - 1] = '\0';
@@ -1859,36 +1936,64 @@ int main(int argc, char** argv) {
                     if (req.op == allyfg::OP_PING) {
                         resp.status = 0;
                     } else if (req.op == allyfg::OP_RESET) {
-                        engine.reset_vfi_ring();
-                        engine.reset_omni_ring();
-                        tel.fg_active = req.active != 0;
-                        if (!tel.fg_active && !tel.sr_active) {
-                            tel.state = "idle";
+                        engine.reset_vfi_ring_if_owner(c->conn_id);
+                        engine.reset_omni_ring_if_owner(c->conn_id);
+                        if (c->conn_id == fg_conn_id && req.active == 0) {
+                            tel.fg_active = false;
+                            fg_conn_id = 0;
                         }
-                        update_tel = true;
+                        if (active_conn_id == 0 || c->conn_id == active_conn_id) {
+                            tel.fg_active = req.active != 0;
+                            if (tel.fg_active) fg_conn_id = c->conn_id;
+                            else if (fg_conn_id == c->conn_id) fg_conn_id = 0;
+                            if (!tel.fg_active && tel.model == "xdna_omni") {
+                                tel.sr_active = false;
+                            }
+                            if (!tel.fg_active && !tel.sr_active) {
+                                tel.state = "idle";
+                            }
+                            update_tel = true;
+                        }
                     } else if (req.op == allyfg::OP_SR_RESET) {
-                        engine.reset_sr_ring();
-                        engine.reset_omni_ring();
-                        tel.sr_active = req.active != 0;
-                        if (!tel.fg_active && !tel.sr_active) {
-                            tel.state = "idle";
+                        engine.reset_sr_ring_if_owner(c->conn_id);
+                        engine.reset_omni_ring_if_owner(c->conn_id);
+                        if (active_conn_id == 0 || c->conn_id == active_conn_id) {
+                            tel.sr_active = req.active != 0;
+                            if (!tel.fg_active && !tel.sr_active) {
+                                tel.state = "idle";
+                            }
+                            update_tel = true;
                         }
-                        update_tel = true;
                     } else if (req.op == allyfg::OP_SR_PROCESS) {
-                        last_npu_work = Clock::now();
-                        active_conn_id = c->conn_id;
-                        update_tel = true;
                         if (req.slot >= allyfg::SHM_SLOTS) {
                             resp.status = 1;
+                        } else if (engine.concurrent_sr_vfi_unsupported() && (req.mult > 1u || tel.fg_active)) {
+                            auto& sr_slot = c->shm->sr_slots[req.slot];
+                            sr_slot.status = 1;
+                            sr_slot.ready = 0;
+                            if (active_conn_id == 0 || c->conn_id == active_conn_id) {
+                                tel.sr_active = false;
+                            }
+                        } else if (Clock::now() < sr_err_until) {
+                            auto& sr_slot = c->shm->sr_slots[req.slot];
+                            sr_slot.status = 1;
+                            sr_slot.ready = 0;
+                            if (active_conn_id == 0 || c->conn_id == active_conn_id) {
+                                tel.sr_active = false;
+                            }
                         } else {
+                            active_conn_id = c->conn_id;
+                            update_tel = true;
                             try {
                                 auto& sr_slot = c->shm->sr_slots[req.slot];
                                 engine.process_sr_slot(sr_slot, c->conn_id);
+                                sync_loaded_models();
                                 tel.npu_loaded = engine.is_loaded();
                                 tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
                                 tel.model = "xdna_tsr";
                                 tel.sr_active = sr_slot.ready != 0;
                                 if (sr_slot.ready) {
+                                    last_npu_work = Clock::now();
                                     tel.state = "active";
                                     tel.last_error.clear();
                                     if (sr_slot.npu_ms > 0.0f) {
@@ -1897,23 +2002,37 @@ int main(int argc, char** argv) {
                                     }
                                 }
                             } catch (const std::exception& e) {
-                                // Non-fatal for SR: report fallback cleanly without killing daemon
+                                // Non-fatal for SR: unload broken XRT session so post-resume recovery works cleanly
+                                engine.unload_sr();
+                                sync_loaded_models();
+                                sr_err_until = Clock::now() + std::chrono::seconds(3);
                                 resp.status = 1;
                                 c->shm->sr_slots[req.slot].status = 2;
                                 c->shm->sr_slots[req.slot].ready = 0;
+                                tel.npu_loaded = engine.is_loaded();
                                 tel.sr_active = false;
                                 tel.last_error = e.what();
-                                std::fprintf(stderr, "[ally-fg-npud] NPU SR error (falling back to spatial): %s\n", e.what());
+                                std::fprintf(stderr, "[ally-fg-npud] NPU SR error (unloaded SR session; falling back to spatial): %s\n", e.what());
                                 std::fflush(stderr);
                             }
                         }
                     } else if (req.op == allyfg::OP_SR_FG_PROCESS) {
-                        last_npu_work = Clock::now();
-                        active_conn_id = c->conn_id;
-                        update_tel = true;
                         if (req.slot >= allyfg::SHM_SLOTS) {
                             resp.status = 1;
+                        } else if (Clock::now() < fg_err_until) {
+                            active_conn_id = c->conn_id;
+                            update_tel = true;
+                            auto& sr_slot = c->shm->sr_slots[req.slot];
+                            auto& fg_slot = c->shm->slots[req.slot];
+                            sr_slot.status = 2; sr_slot.ready = 0;
+                            fg_slot.status = 2; fg_slot.ready = 0;
+                            tel.fg_active = false;
+                            if (fg_conn_id == c->conn_id) fg_conn_id = 0;
+                            tel.sr_active = false;
+                            resp.status = 2;
                         } else {
+                            active_conn_id = c->conn_id;
+                            update_tel = true;
                             auto& sr_slot = c->shm->sr_slots[req.slot];
                             auto& fg_slot = c->shm->slots[req.slot];
                             const bool use_omni = engine.has_omni_model()
@@ -1924,6 +2043,8 @@ int main(int argc, char** argv) {
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
                                     engine.process_omni_slot(sr_slot, fg_slot, c->conn_id);
+                                    sync_loaded_models();
+                                    last_npu_work = Clock::now();
                                     if (engine.active_model_id() != prev_m) {
                                         ema_npu_ms = 0.0f;
                                         ema_cpu_ms = 0.0f;
@@ -1934,6 +2055,7 @@ int main(int argc, char** argv) {
                                     tel.state = "active";
                                     tel.sr_active = sr_slot.ready != 0;
                                     tel.fg_active = true;
+                                    fg_conn_id = c->conn_id;
                                     tel.last_error.clear();
                                     if (sr_slot.npu_ms > 0.0f) {
                                         ema_npu_ms = (ema_npu_ms == 0.0f) ? sr_slot.npu_ms : (ema_npu_ms * 0.85f + sr_slot.npu_ms * 0.15f);
@@ -1942,7 +2064,10 @@ int main(int argc, char** argv) {
                                         ema_sr_cpu_ms = ema_cpu_ms;
                                     }
                                 } catch (const std::exception& e) {
+                                    sync_loaded_models_mask(engine.concurrent_sr_vfi_unsupported() ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
                                     engine.unload();
+                                    sync_loaded_models();
+                                    fg_err_until = Clock::now() + std::chrono::seconds(3);
                                     resp.status = 2;
                                     fg_slot.status = 2;
                                     fg_slot.ready = 0;
@@ -1950,6 +2075,7 @@ int main(int argc, char** argv) {
                                     sr_slot.ready = 0;
                                     tel.npu_loaded = false;
                                     tel.fg_active = false;
+                                    if (fg_conn_id == c->conn_id) fg_conn_id = 0;
                                     tel.sr_active = false;
                                     tel.state = "error";
                                     tel.last_error = e.what();
@@ -1959,9 +2085,10 @@ int main(int argc, char** argv) {
                                 }
                             } else {
                                 // Fallback: sequential XDNA-TSR + XDNA-VFI (skip SR if XRT can't hold both concurrently)
-                                if (!engine.concurrent_sr_vfi_unsupported() && engine.has_sr_model()) {
+                                if (!engine.concurrent_sr_vfi_unsupported() && engine.has_sr_model() && Clock::now() >= sr_err_until) {
                                     try {
                                         engine.process_sr_slot(sr_slot, c->conn_id);
+                                        sync_loaded_models();
                                         tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
                                         tel.sr_active = sr_slot.ready != 0;
                                         if (sr_slot.ready && sr_slot.npu_ms > 0.0f) {
@@ -1969,10 +2096,13 @@ int main(int argc, char** argv) {
                                             ema_sr_cpu_ms = (ema_sr_cpu_ms == 0.0f) ? sr_slot.cpu_glue_ms : (ema_sr_cpu_ms * 0.85f + sr_slot.cpu_glue_ms * 0.15f);
                                         }
                                     } catch (const std::exception& e) {
+                                        engine.unload_sr();
+                                        sync_loaded_models();
+                                        sr_err_until = Clock::now() + std::chrono::seconds(3);
                                         sr_slot.status = 2;
                                         sr_slot.ready = 0;
                                         tel.sr_active = false;
-                                        std::fprintf(stderr, "[ally-fg-npud] NPU SR error in SR+FG (falling back to spatial): %s\n", e.what());
+                                        std::fprintf(stderr, "[ally-fg-npud] NPU SR error in SR+FG (unloaded SR; falling back to spatial): %s\n", e.what());
                                         std::fflush(stderr);
                                     }
                                 } else {
@@ -1983,6 +2113,8 @@ int main(int argc, char** argv) {
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
                                     engine.process_slot(fg_slot, c->conn_id);
+                                    sync_loaded_models();
+                                    last_npu_work = Clock::now();
                                     if (engine.active_model_id() != prev_m) {
                                         ema_npu_ms = 0.0f;
                                         ema_cpu_ms = 0.0f;
@@ -1991,18 +2123,26 @@ int main(int argc, char** argv) {
                                     tel.model = "xdna_vfi";
                                     tel.state = "active";
                                     tel.fg_active = true;
+                                    fg_conn_id = c->conn_id;
                                     tel.last_error.clear();
                                     if (fg_slot.npu_ms > 0.0f) {
                                         ema_npu_ms = (ema_npu_ms == 0.0f) ? fg_slot.npu_ms : (ema_npu_ms * 0.85f + fg_slot.npu_ms * 0.15f);
                                         ema_cpu_ms = (ema_cpu_ms == 0.0f) ? fg_slot.cpu_glue_ms : (ema_cpu_ms * 0.85f + fg_slot.cpu_glue_ms * 0.15f);
                                     }
                                 } catch (const std::exception& e) {
+                                    sync_loaded_models_mask(engine.concurrent_sr_vfi_unsupported() ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
                                     engine.unload();
+                                    sync_loaded_models();
+                                    fg_err_until = Clock::now() + std::chrono::seconds(3);
                                     resp.status = 2;
                                     fg_slot.status = 2;
                                     fg_slot.ready = 0;
+                                    sr_slot.status = 2;
+                                    sr_slot.ready = 0;
                                     tel.npu_loaded = false;
                                     tel.fg_active = false;
+                                    if (fg_conn_id == c->conn_id) fg_conn_id = 0;
+                                    tel.sr_active = false;
                                     tel.state = "error";
                                     tel.last_error = e.what();
                                     write_stats(stats_path, tel);
@@ -2012,17 +2152,29 @@ int main(int argc, char** argv) {
                             }
                         }
                     } else if (req.op == allyfg::OP_PROCESS) {
-                        last_npu_work = Clock::now();
-                        active_conn_id = c->conn_id;
-                        update_tel = true;
-                        tel.sr_active = false;
                         if (req.slot >= allyfg::SHM_SLOTS) {
                             resp.status = 1;
+                        } else if (Clock::now() < fg_err_until) {
+                            active_conn_id = c->conn_id;
+                            update_tel = true;
+                            tel.sr_active = false;
+                            tel.fg_active = false;
+                            if (fg_conn_id == c->conn_id) fg_conn_id = 0;
+                            c->shm->slots[req.slot].status = 2;
+                            c->shm->slots[req.slot].ready = 0;
+                            resp.status = 2;
                         } else {
+                            active_conn_id = c->conn_id;
+                            update_tel = true;
+                            tel.sr_active = false;
                             try {
                                 auto& slot = c->shm->slots[req.slot];
                                 uint32_t prev_m = engine.active_model_id();
                                 engine.process_slot(slot, c->conn_id);
+                                sync_loaded_models();
+                                if (slot.status == 0) {
+                                    last_npu_work = Clock::now();
+                                }
                                 if (engine.active_model_id() != prev_m) {
                                     ema_npu_ms = 0.0f;
                                     ema_cpu_ms = 0.0f;
@@ -2036,12 +2188,16 @@ int main(int argc, char** argv) {
                                     ema_cpu_ms = (ema_cpu_ms == 0.0f) ? slot.cpu_glue_ms : (ema_cpu_ms * 0.85f + slot.cpu_glue_ms * 0.15f);
                                 }
                             } catch (const std::exception& e) {
+                                sync_loaded_models_mask(engine.concurrent_sr_vfi_unsupported() ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
                                 engine.unload();
+                                sync_loaded_models();
+                                fg_err_until = Clock::now() + std::chrono::seconds(3);
                                 resp.status = 2;
                                 c->shm->slots[req.slot].status = 2;
                                 c->shm->slots[req.slot].ready = 0;
                                 tel.npu_loaded = false;
                                 tel.fg_active = false;
+                                if (fg_conn_id == c->conn_id) fg_conn_id = 0;
                                 tel.state = "error";
                                 tel.last_error = e.what();
                                 write_stats(stats_path, tel);
@@ -2060,6 +2216,8 @@ int main(int argc, char** argv) {
                         tel.mult = req.mult;
                         if (req.op == allyfg::OP_PROCESS && resp.status == 0) {
                             tel.fg_active = req.active != 0;
+                            if (tel.fg_active) fg_conn_id = c->conn_id;
+                            else if (fg_conn_id == c->conn_id) fg_conn_id = 0;
                         }
                         tel.npu_ms = ema_npu_ms;
                         tel.cpu_glue_ms = ema_cpu_ms;
@@ -2077,12 +2235,19 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(dropped_id), c->pid, c->app_name.c_str());
                 std::fflush(stderr);
                 clients.erase(clients.begin() + static_cast<ptrdiff_t>(i));
+                engine.reset_vfi_ring_if_owner(dropped_id);
+                engine.reset_sr_ring_if_owner(dropped_id);
+                engine.reset_omni_ring_if_owner(dropped_id);
                 if (clients.empty()) {
                     engine.reset_ring();
                     reset_telemetry_idle();
                     write_stats(stats_path, tel);
                 } else if (dropped_id == active_conn_id) {
                     reset_telemetry_idle();
+                    write_stats(stats_path, tel);
+                } else if (dropped_id == fg_conn_id) {
+                    tel.fg_active = false;
+                    fg_conn_id = 0;
                     write_stats(stats_path, tel);
                 }
                 break;
@@ -2093,8 +2258,12 @@ int main(int argc, char** argv) {
         auto now = Clock::now();
         if (engine.is_loaded() && idle_unload_sec > 0 &&
             std::chrono::duration_cast<std::chrono::seconds>(now - last_npu_work).count() >= idle_unload_sec) {
+            // Clear loaded_models BEFORE tearing down sessions so any racing client sees load budget needed
+            sync_loaded_models_mask(engine.concurrent_sr_vfi_unsupported() ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
             engine.unload();
+            sync_loaded_models();
             tel.npu_loaded = false;
+            reset_telemetry_idle();
             write_stats(stats_path, tel);
         }
 

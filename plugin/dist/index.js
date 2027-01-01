@@ -46,28 +46,42 @@ function currentGame() {
     return { id: null, name: "" };
 }
 
-// Debounced draft slider: keeps focus intact and never snaps back mid-adjustment.
+// Debounced draft slider: keeps focus intact, never snaps back, and flushes pending edits on unmount.
 function useDraftSlider(send, gen, setSt, setErr, resetKey) {
     const [draft, setDraft] = React.useState(null);
     const timer = React.useRef(null);
     const moves = React.useRef(0);
+    const pending = React.useRef(null);
     React.useEffect(() => {
         if (timer.current) {
             clearTimeout(timer.current);
             timer.current = null;
         }
+        pending.current = null;
         moves.current++;
         setDraft(null);
     }, [resetKey]);
-    React.useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+    React.useEffect(() => () => {
+        if (timer.current) {
+            clearTimeout(timer.current);
+            timer.current = null;
+        }
+        if (pending.current) {
+            const p = pending.current;
+            pending.current = null;
+            Promise.resolve(p.send(p.value)).catch(() => {});
+        }
+    }, []);
     const onChange = (value) => {
         const move = ++moves.current;
         const sendNow = send;
         gen.current++;
         setDraft(value);
+        pending.current = { send: sendNow, value };
         if (timer.current) clearTimeout(timer.current);
         timer.current = setTimeout(async () => {
             timer.current = null;
+            pending.current = null;
             const started = ++gen.current;
             let next = null;
             let error = null;
@@ -102,10 +116,11 @@ function Fold({ id, title, summary, children }) {
         open ? children : null);
 }
 
-function statusSummary(st, game) {
+function statusSummary(st, game, isBenching) {
     if (!st) return "…";
     const rt = st.runtime || {};
     if (rt.installing) return rt.install_step || "Installing…";
+    if (isBenching || st.benching) return "Benchmarking NPU…";
     const ls = st.layer_stats || {};
     const cfg = st.config || {};
     const srTag = ls.sr_active && ls.lr_h && ls.hr_h ? `${ls.lr_h}p→${ls.hr_h}p` : null;
@@ -259,6 +274,7 @@ function Content() {
     }
 
     const staleGame = (st.game_id ?? null) !== (targetId ?? null);
+    const isBenching = benching || !!st.benching;
     const cfg = st.config || {};
     const gcfg = st.global_config || {};
     const rt = st.runtime || {};
@@ -287,7 +303,7 @@ function Content() {
     return h(React.Fragment, null,
         h(DFL.PanelSection, { title: game.id ? game.name : "Global Defaults" },
             row("status", h(DFL.Field, { label: "Status", focusable: true },
-                h("span", { style: activeColor ? { color: activeColor } : undefined }, statusSummary(st, game)))),
+                h("span", { style: activeColor ? { color: activeColor } : undefined }, statusSummary(st, game, isBenching)))),
             err ? row("err", h("div", { style: { fontSize: "11px", color: "#ff6b6b" } }, err)) : null,
             rt.install_error ? row("ierr", h("div", { style: { fontSize: "11px", color: "#ff6b6b" } }, rt.install_error)) : null,
             rt.npu_hint ? row("npu_hint", h("div", { style: { fontSize: "11px", color: "#f5c542", lineHeight: "1.35" } }, rt.npu_hint)) : null,
@@ -393,11 +409,11 @@ function Content() {
         h(Fold, {
             id: "npu",
             title: "NPU & Daemon",
-            summary: daemon.running ? `Running (PID ${daemon.pid})` : "Stopped",
+            summary: isBenching ? "Benchmarking…" : (daemon.running ? `Running (PID ${daemon.pid})` : "Stopped"),
         },
             row("daemon_btn", h(DFL.ButtonItem, {
                 layout: "below",
-                disabled: !ready || rt.installing || benching,
+                disabled: !ready || rt.installing || isBenching,
                 onClick: () => runAction(() => daemonControl(daemon.running ? "stop" : "start", targetId)),
             }, daemon.running ? "Stop NPU Daemon" : "Start NPU Daemon")),
             row("autostart", h(DFL.ToggleField, {
@@ -407,7 +423,7 @@ function Content() {
             })),
             row("bench", h(DFL.ButtonItem, {
                 layout: "below",
-                disabled: benching || !ready || rt.installing,
+                disabled: isBenching || !ready || rt.installing,
                 description: st.bench || null,
                 onClick: async () => {
                     setBenching(true);
@@ -417,10 +433,10 @@ function Content() {
                         setBenching(false);
                     }
                 },
-            }, benching ? "Benchmarking…" : "Benchmark NPU")),
+            }, isBenching ? "Benchmarking…" : "Benchmark NPU")),
             row("reinstall", h(DFL.ButtonItem, {
                 layout: "below",
-                disabled: rt.installing || rt.npu_status !== "ok",
+                disabled: rt.installing || isBenching || rt.npu_status !== "ok",
                 onClick: () => runAction(() => installRuntime(targetId)),
             }, rt.installing ? (rt.install_step || "Installing…") : "Reinstall NPU Runtime"))));
 }

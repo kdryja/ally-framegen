@@ -46,6 +46,16 @@ static constexpr uint32_t SR_RES_CH         = 27u;                              
 static constexpr uint32_t SR_STATE_CH       = 8u;
 static constexpr uint32_t SR_OUT_BYTES      = SR_RES_CH * SR_GRID_H * SR_GRID_W;       // 6,220,800 int8 bytes (NCHW)
 
+// ShmRegion::has_sr_model capability bitmask (set by daemon on handshake)
+static constexpr uint32_t CAP_SR_TSR       = 1u << 0; // standalone XDNA-TSR-1.5x available
+static constexpr uint32_t CAP_SR_OMNI      = 1u << 1; // fused single-pass XDNA-Omni v1 available
+
+// ShmRegion::loaded_models bitmask (updated atomically by daemon on load/unload)
+static constexpr uint32_t LOADED_VFI                   = 1u << 0;
+static constexpr uint32_t LOADED_TSR                   = 1u << 1;
+static constexpr uint32_t LOADED_OMNI                  = 1u << 2;
+static constexpr uint32_t LOADED_NO_CONCURRENT_SR_VFI  = 1u << 3;
+
 // ShmSlot::flags bits
 static constexpr uint32_t FLAG_INPUT_BGRA  = 1u << 0;
 static constexpr uint32_t FLAG_SKIP_STATIC = 1u << 1;
@@ -121,8 +131,8 @@ struct ShmRegion {
     uint32_t version;
     uint32_t num_slots;
     uint32_t client_pid;
-    uint32_t has_sr_model; // Set by daemon on connect handshake before 'K' ack
-    uint32_t _pad0;
+    uint32_t has_sr_model; // Bitmask (CAP_SR_TSR | CAP_SR_OMNI), set by daemon on handshake before 'K' ack
+    uint32_t loaded_models;// Bitmask (LOADED_VFI | LOADED_TSR | LOADED_OMNI), updated by daemon on load/unload
     char     app_name[128];
     ShmSlot   slots[SHM_SLOTS];
     SrShmSlot sr_slots[SHM_SLOTS];

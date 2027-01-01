@@ -17,6 +17,7 @@ import json
 import math
 import os
 import pwd
+import resource
 import shutil
 import signal
 import stat
@@ -352,8 +353,8 @@ def _find_system_lib(names, search_dirs=("/usr/lib64", "/usr/lib", "/usr/lib/x86
     return None
 
 
-def _extract_deb_data_tar(deb_path, dst_dir):
-    """Pure-Python Debian .deb (ar) extractor — avoids depending on `ar` (binutils) on Bazzite/SteamOS."""
+def _find_deb_data_tar_span(deb_path):
+    """Locate (member_name, byte_offset, byte_size) of data.tar.* inside a Debian .deb (ar) archive."""
     with open(deb_path, "rb") as f:
         magic = f.read(8)
         if magic != b"!<arch>\n":
@@ -366,19 +367,40 @@ def _extract_deb_data_tar(deb_path, dst_dir):
                 raise RuntimeError(f"Corrupt ar member header in {os.path.basename(deb_path)}")
             raw_name = hdr[:16].decode("ascii", "replace").strip().rstrip("/")
             size = int(hdr[48:58].decode("ascii", "replace").strip())
+            data_off = f.tell()
             if raw_name.startswith("data.tar"):
-                out_path = os.path.join(dst_dir, raw_name)
-                remaining = size
-                with open(out_path, "wb") as out_f:
-                    while remaining > 0:
-                        chunk = f.read(min(remaining, 1024 * 1024))
-                        if not chunk:
-                            raise RuntimeError(f"Truncated {raw_name} in {os.path.basename(deb_path)}")
-                        out_f.write(chunk)
-                        remaining -= len(chunk)
-                return out_path
+                return raw_name, data_off, size
             f.seek(size + (size & 1), os.SEEK_CUR)
     raise RuntimeError(f"No data.tar.* member found in {os.path.basename(deb_path)}")
+
+
+def _tar_comp_flags(member_name):
+    if member_name.endswith(".xz"):
+        return ("-J",)
+    if member_name.endswith(".zst"):
+        return ("--zstd",)
+    if member_name.endswith(".gz"):
+        return ("-z",)
+    if member_name.endswith(".bz2"):
+        return ("-j",)
+    return ()
+
+
+def _extract_deb_data_tar(deb_path, dst_dir):
+    """Pure-Python Debian .deb (ar) extractor — avoids depending on `ar` (binutils) on Bazzite/SteamOS."""
+    raw_name, data_off, size = _find_deb_data_tar_span(deb_path)
+    out_path = os.path.join(dst_dir, raw_name)
+    remaining = size
+    with open(deb_path, "rb") as f:
+        f.seek(data_off)
+        with open(out_path, "wb") as out_f:
+            while remaining > 0:
+                chunk = f.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise RuntimeError(f"Truncated {raw_name} in {os.path.basename(deb_path)}")
+                out_f.write(chunk)
+                remaining -= len(chunk)
+    return out_path
 
 
 def _parse_posix_acl_rw(xattr_bytes, uid, user_gids, st_gid):
@@ -429,9 +451,13 @@ def _user_can_rw_device(dev_path, uid=None):
 
     Supports standard UNIX permissions, supplementary groups, and Linux POSIX ACLs
     (systemd-logind uaccess on Bazzite / Fedora / CachyOS / SteamOS).
+    Note: Decky Loader drops privileges via setgid+setuid WITHOUT initgroups(), so
+    os.access() can falsely return False for users whose access comes from /etc/group
+    (e.g., `render`). Therefore only fast-path True on os.access() and fall through
+    to stat + /etc/group + POSIX ACL evaluation on False.
     """
-    if uid is None and os.getuid() != 0:
-        return os.access(dev_path, os.R_OK | os.W_OK)
+    if uid is None and os.getuid() != 0 and os.access(dev_path, os.R_OK | os.W_OK):
+        return True
     try:
         st = os.stat(dev_path)
     except OSError:
@@ -464,11 +490,9 @@ def _user_can_rw_device(dev_path, uid=None):
         except OSError:
             pass
 
-    if (mode & 0o006) == 0o006:
-        return True
-    if (mode & 0o060) == 0o060 and st.st_gid in user_gids:
-        return True
-    return False
+    if st.st_gid in user_gids:
+        return (mode & 0o060) == 0o060
+    return (mode & 0o006) == 0o006
 
 
 def _find_amdxdna_blacklist(modprobe_dirs=("/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d")):
@@ -681,9 +705,20 @@ def _detect_npu(
     }
 
 
+def _parse_systemd_show_props(stdout):
+    """Parse Key=Value lines from `systemctl show` (independent of D-Bus property emission order)."""
+    props = {}
+    for ln in (stdout or "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
 class Plugin:
     def __init__(self):
         self._proc = None
+        self._autostart_task = None
         self._install_task = None
         self._install_state = {"installing": False, "step": "", "error": ""}
         self._benching = False
@@ -800,12 +835,12 @@ class Plugin:
         except Exception:
             pass
         if query_systemd:
-            r = self._systemctl_user("show", "-p", "MainPID,ActiveState", "--value", SERVICE_NAME)
+            r = self._systemctl_user("show", "-p", "MainPID,ActiveState", SERVICE_NAME)
             if r is not None and r.returncode == 0:
-                lines = [ln.strip() for ln in r.stdout.splitlines()]
-                if len(lines) >= 2 and lines[1] in ("active", "activating"):
+                props = _parse_systemd_show_props(r.stdout)
+                if props.get("ActiveState") in ("active", "activating"):
                     try:
-                        pid = int(lines[0])
+                        pid = int(props.get("MainPID", "0") or "0")
                         if pid > 1:
                             return True, pid
                     except ValueError:
@@ -818,8 +853,8 @@ class Plugin:
             return True, pid
         if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
             return False, 0
-        # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK
-        # (plugin_loader.service only has systemd's default 8 MB memlock, which breaks amdxdna mmap).
+        # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK and `render` group
+        # (plugin_loader.service only has 8 MB memlock and no supplementary groups, which breaks amdxdna).
         self._ensure_systemd_unit()
         r = self._systemctl_user("start", SERVICE_NAME)
         if r is not None and r.returncode == 0:
@@ -832,7 +867,18 @@ class Plugin:
             # Do not spawn a duplicate unmanaged daemon when systemd accepted start
             decky.logger.warning(f"systemd --user accepted start for {SERVICE_NAME}, still starting")
             return False, 0
-        # Fallback if systemd --user bus is unavailable
+        # Avoid spawning a permanently wedged 8 MB memlock Popen daemon on systemd hosts during cold boot
+        if os.path.isdir("/run/systemd/system"):
+            try:
+                _, hard_ml = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+            except (OSError, ValueError):
+                hard_ml = 0
+            if hard_ml != resource.RLIM_INFINITY and hard_ml < 64 * 1024 * 1024:
+                decky.logger.warning(
+                    f"Skipping direct daemon spawn: systemd --user unavailable and RLIMIT_MEMLOCK hard={hard_ml} (<64 MB)"
+                )
+                return False, 0
+        # Fallback for non-systemd environments or sessions with sufficient memlock
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
         idle_s = int(settings.get("idle_unload_sec", 30))
         with open(DAEMON_LOG, "ab") as log_f:
@@ -952,26 +998,43 @@ class Plugin:
             "stats": stats,
             "layer_stats": layer_stats,
             "bench": self._bench_result,
+            "benching": self._benching,
         }
+
+    async def _autostart_daemon(self):
+        """Wait for systemd --user bus on cold boot before starting the NPU daemon."""
+        if os.path.isdir("/run/systemd/system"):
+            for _ in range(20):
+                if os.path.exists(os.path.join(_runtime_dir(), "bus")):
+                    break
+                await asyncio.sleep(1.0)
+        async with self._lock:
+            if self._install_state["installing"] or self._benching:
+                return
+            settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+            if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
+                await asyncio.to_thread(self._start_daemon_sync)
 
     async def _main(self):
         decky.logger.info("XDNA Omni plugin starting")
-        try:
-            await asyncio.to_thread(self._sync_bundled_assets)
-        except Exception as e:
-            decky.logger.error(f"Asset sync failed: {e}")
-        settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
-        if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
-            await asyncio.to_thread(self._start_daemon_sync)
+        async with self._lock:
+            try:
+                await asyncio.to_thread(self._sync_bundled_assets)
+            except Exception as e:
+                decky.logger.error(f"Asset sync failed: {e}")
+            settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+            if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
+                self._autostart_task = asyncio.create_task(self._autostart_daemon())
 
     async def _unload(self):
         decky.logger.info("XDNA Omni plugin unloading")
-        if self._install_task and not self._install_task.done():
-            self._install_task.cancel()
-            try:
-                await asyncio.wait_for(self._install_task, timeout=5)
-            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-                pass
+        for task in (self._autostart_task, self._install_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(task, timeout=5)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
         await asyncio.to_thread(self._stop_daemon_sync)
 
     async def get_state(self, game_id=None):
@@ -1002,9 +1065,17 @@ class Plugin:
 
     async def daemon_control(self, action, game_id=None):
         async with self._lock:
+            settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+            if action == "autostart_on":
+                settings["autostart"] = True
+                _save_json(SETTINGS_PATH, settings)
+                return await asyncio.to_thread(self._build_state, game_id)
+            if action == "autostart_off":
+                settings["autostart"] = False
+                _save_json(SETTINGS_PATH, settings)
+                return await asyncio.to_thread(self._build_state, game_id)
             if self._install_state["installing"] or self._benching:
                 return await asyncio.to_thread(self._build_state, game_id)
-            settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
             if action == "start":
                 await asyncio.to_thread(self._sync_bundled_assets)
                 await asyncio.to_thread(self._start_daemon_sync)
@@ -1014,12 +1085,6 @@ class Plugin:
                 await asyncio.to_thread(self._stop_daemon_sync)
                 await asyncio.to_thread(self._sync_bundled_assets)
                 await asyncio.to_thread(self._start_daemon_sync)
-            elif action == "autostart_on":
-                settings["autostart"] = True
-                _save_json(SETTINGS_PATH, settings)
-            elif action == "autostart_off":
-                settings["autostart"] = False
-                _save_json(SETTINGS_PATH, settings)
             return await asyncio.to_thread(self._build_state, game_id)
 
     async def run_bench(self, game_id=None):
@@ -1050,25 +1115,51 @@ class Plugin:
                 await asyncio.to_thread(self._stop_daemon_sync)
 
         proc = None
+        used_systemd_run = False
+        bench_unit = "ally-fg-bench.service"
+
+        async def _cleanup_bench_proc():
+            if used_systemd_run:
+                try:
+                    await asyncio.to_thread(self._systemctl_user, "stop", bench_unit)
+                except Exception:
+                    pass
+            if proc is not None and proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except Exception:
+                    pass
+
         try:
             env = _clean_env()
             cmd = [DAEMON_BIN, "--base", SHARE_DIR, "--bench", "--model", model_arg]
             if os.path.exists(os.path.join(_runtime_dir(), "bus")) and shutil.which("systemd-run"):
-                cmd = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet", "--"] + cmd
+                used_systemd_run = True
+                await asyncio.to_thread(self._systemctl_user, "stop", bench_unit)
+                await asyncio.to_thread(self._systemctl_user, "reset-failed", bench_unit)
+                cmd = [
+                    "systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet",
+                    "--unit=ally-fg-bench", "--property=RuntimeMaxSec=45",
+                    "--property=TimeoutStopSec=5", "--",
+                ] + cmd
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
             except asyncio.TimeoutError:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
+                await _cleanup_bench_proc()
                 self._bench_result = "Bench timed out"
             else:
                 txt = out.decode("utf-8", "replace").strip()
@@ -1077,19 +1168,17 @@ class Plugin:
                 else:
                     self._bench_result = (err.decode("utf-8", "replace").strip() or "Bench failed")[-160:]
         except BaseException as e:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
+            await _cleanup_bench_proc()
             if isinstance(e, asyncio.CancelledError):
                 raise
             self._bench_result = f"Bench error: {e}"
         finally:
-            if was_running:
-                await asyncio.to_thread(self._start_daemon_sync)
-            async with self._lock:
+            try:
+                if was_running:
+                    await asyncio.to_thread(self._start_daemon_sync)
+            except Exception as e:
+                decky.logger.error(f"Failed restarting daemon after bench: {e}")
+            finally:
                 self._benching = False
         async with self._lock:
             return await asyncio.to_thread(self._build_state, game_id)
@@ -1108,15 +1197,22 @@ class Plugin:
 
         async def run_cmd(*args):
             p = await asyncio.create_subprocess_exec(
-                *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
             try:
                 out, err = await p.communicate()
             except BaseException:
                 if p.returncode is None:
                     try:
-                        p.kill()
-                        await p.wait()
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(p.wait(), timeout=5)
                     except Exception:
                         pass
                 raise
@@ -1182,23 +1278,77 @@ class Plugin:
             self._install_state["step"] = "Extracting minimal NPU libraries..."
             rai_sub = os.path.join(tmp_dir, "rai_deb")
             os.makedirs(rai_sub, exist_ok=True)
-            rai_data_tar = await asyncio.to_thread(_extract_deb_data_tar, rai_deb, rai_sub)
+            # Stream data.tar.* directly from rai.deb into tar stdin (avoids writing a 2.3 GB duplicate temp file!)
+            rai_member, rai_off, rai_sz = await asyncio.to_thread(_find_deb_data_tar_span, rai_deb)
+            rai_members = (
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0",
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so",
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so",
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so",
+                "*AMD_AIE2P_4x8_CMC_Overlay.xclbin",
+            )
+            tar_cmd = ["tar", *_tar_comp_flags(rai_member), "-xf", "-", "-C", rai_sub, "--wildcards", *rai_members]
+            tar_env = dict(env, LC_ALL="C")
+            tp = await asyncio.create_subprocess_exec(
+                *tar_cmd,
+                env=tar_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            stderr_task = asyncio.create_task(tp.stderr.read())
+            pipe_broken = False
+            try:
+                with open(rai_deb, "rb") as rf:
+                    rf.seek(rai_off)
+                    rem = rai_sz
+                    while rem > 0:
+                        chunk = await asyncio.to_thread(rf.read, min(rem, 1024 * 1024))
+                        if not chunk:
+                            raise RuntimeError(f"Truncated {rai_member} in rai.deb")
+                        rem -= len(chunk)
+                        try:
+                            tp.stdin.write(chunk)
+                            await tp.stdin.drain()
+                        except (BrokenPipeError, ConnectionResetError):
+                            pipe_broken = (rem > 0)
+                            break
+                try:
+                    tp.stdin.close()
+                    await tp.stdin.wait_closed()
+                except Exception:
+                    pass
+                await tp.wait()
+                tar_err = await stderr_task
+            except BaseException:
+                try:
+                    if tp.stdin is not None:
+                        tp.stdin.close()
+                except Exception:
+                    pass
+                if tp.returncode is None:
+                    try:
+                        os.killpg(tp.pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            tp.kill()
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(tp.wait(), timeout=5)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if not stderr_task.done():
+                    stderr_task.cancel()
+                    try:
+                        await stderr_task
+                    except BaseException:
+                        pass
             try:
                 os.unlink(rai_deb)
-            except OSError:
-                pass
-            await run_cmd(
-                "bash", "-c",
-                'cd "$1" && tar -xf "$2" '
-                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0 "
-                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so "
-                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so "
-                "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so && "
-                '(tar --wildcards -xf "$2" "*AMD_AIE2P_4x8_CMC_Overlay.xclbin" || true)',
-                "--", rai_sub, rai_data_tar,
-            )
-            try:
-                os.unlink(rai_data_tar)
             except OSError:
                 pass
 
@@ -1218,6 +1368,26 @@ class Plugin:
                 os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_coreutil.so.2.26.89"),
                 os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_driver_xdna.so.2.26.260102.59.release"),
             )
+            missing_so = [os.path.basename(f) for f in src_files if not os.path.isfile(f)]
+            tar_err_txt = tar_err.decode("utf-8", "replace").strip() if tar_err else ""
+            if missing_so:
+                raise RuntimeError(f"Failed extracting NPU libraries ({', '.join(missing_so)}): {tar_err_txt[-200:]}")
+            if tp.returncode != 0 or pipe_broken:
+                err_lines = [ln.strip() for ln in tar_err_txt.splitlines() if ln.strip()]
+                only_opt_xclbin = (
+                    not pipe_broken
+                    and xclbin_src is None
+                    and bool(err_lines)
+                    and all(
+                        ("AMD_AIE2P_4x8_CMC_Overlay.xclbin: Not found in archive" in ln)
+                        or ln.endswith("Exiting with failure status due to previous errors")
+                        for ln in err_lines
+                    )
+                )
+                if not only_opt_xclbin:
+                    raise RuntimeError(
+                        f"tar extraction failed (rc={tp.returncode}, broken_pipe={pipe_broken}): {tar_err_txt[-200:]}"
+                    )
             file_pairs = [(f, os.path.join(RUNTIME_LIB_DIR, os.path.basename(f))) for f in src_files]
             sys_ncurses = _find_system_lib(("libncursesw.so.6", "libncurses.so.6"))
             symlinks = [
@@ -1234,14 +1404,18 @@ class Plugin:
             await asyncio.to_thread(self._sync_bundled_assets)
             if not self._has_runtime():
                 raise RuntimeError("Installed runtime is missing required shared libraries or SONAME symlinks")
-            self._install_state = {"installing": False, "step": "Done", "error": ""}
-            await asyncio.to_thread(self._start_daemon_sync)
+            self._install_state["step"] = "Starting NPU daemon..."
+            async with self._lock:
+                await asyncio.to_thread(self._start_daemon_sync)
+                self._install_state = {"installing": False, "step": "Done", "error": ""}
         except asyncio.CancelledError:
-            self._install_state = {"installing": False, "step": "", "error": ""}
+            async with self._lock:
+                self._install_state = {"installing": False, "step": "", "error": ""}
             raise
         except Exception as e:
             decky.logger.error(f"Runtime install failed: {e}")
-            self._install_state = {"installing": False, "step": "", "error": str(e)}
+            async with self._lock:
+                self._install_state = {"installing": False, "step": "", "error": str(e)}
         finally:
             if tmp_dir:
                 await asyncio.to_thread(shutil.rmtree, tmp_dir, True)

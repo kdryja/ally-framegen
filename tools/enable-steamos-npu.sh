@@ -12,7 +12,7 @@
 #   sudo bash enable-steamos-npu.sh          # enable NPU + regenerate GRUB
 #   sudo bash enable-steamos-npu.sh --force  # skip PCI 1022:17f0 hardware check
 #   sudo bash enable-steamos-npu.sh --revert # restore original GRUB, modprobe & limits
-set -euo pipefail
+set -Eeuo pipefail
 
 GRUB_STEAMOS="/etc/default/grub-steamos"
 LIMITS_FILE="/etc/security/limits.d/90-ally-fg-memlock.conf"
@@ -66,18 +66,21 @@ regen_grub() {
 if [[ "${MODE}" == "revert" ]]; then
     echo "==> Reverting XDNA Omni SteamOS NPU changes..."
     restored_grub=0
+    REVERTED_BACKUPS=()
     shopt -s nullglob
     for bak in "${GRUB_STEAMOS}.bak.ally-fg" /etc/default/grub.bak.ally-fg /etc/default/grub.d/*.cfg.bak.ally-fg; do
+        [[ -f "${bak}" ]] || continue
         orig="${bak%.bak.ally-fg}"
         cp -a "${bak}" "${orig}"
-        rm -f "${bak}"
+        REVERTED_BACKUPS+=("${bak}")
         echo "  Restored ${orig} from backup."
         restored_grub=1
     done
     for bak in /etc/modprobe.d/*.conf.bak.ally-fg; do
+        [[ -f "${bak}" ]] || continue
         orig="${bak%.bak.ally-fg}"
         cp -a "${bak}" "${orig}"
-        rm -f "${bak}"
+        REVERTED_BACKUPS+=("${bak}")
         echo "  Restored ${orig} from backup."
     done
     shopt -u nullglob
@@ -90,6 +93,9 @@ if [[ "${MODE}" == "revert" ]]; then
     else
         echo "  No GRUB backups found (leaving GRUB untouched)."
     fi
+    for bak in "${REVERTED_BACKUPS[@]}"; do
+        rm -f "${bak}"
+    done
     echo "Done. Reboot to restore default SteamOS boot flags."
     exit 0
 fi
@@ -144,6 +150,8 @@ shopt -u nullglob
 
 # Track modified files so an unexpected failure (e.g. broken grub-mkconfig) rolls back cleanly
 MODIFIED_FILES=()
+NEW_BACKUPS=()
+CREATED_LIMITS=0
 rollback_on_err() {
     local rc=$?
     echo "Error: script failed (exit ${rc}); rolling back modified files..." >&2
@@ -152,6 +160,12 @@ rollback_on_err() {
             cp -a "${f}.bak.ally-fg" "$f" || true
         fi
     done
+    for b in "${NEW_BACKUPS[@]}"; do
+        rm -f "$b" || true
+    done
+    if [[ "${CREATED_LIMITS}" -eq 1 ]]; then
+        rm -f "${LIMITS_FILE}" || true
+    fi
     exit "${rc}"
 }
 trap rollback_on_err ERR
@@ -161,28 +175,38 @@ shopt -s nullglob
 for f in /etc/modprobe.d/*.conf; do
     if grep -Eq '^[[:space:]]*(blacklist[[:space:]]+amdxdna|install[[:space:]]+amdxdna[[:space:]].*(false|true))' "$f"; then
         echo "==> Removing amdxdna blacklist in $f (backup: ${f}.bak.ally-fg)..."
-        cp -a "$f" "${f}.bak.ally-fg"
+        if [[ ! -f "${f}.bak.ally-fg" ]]; then
+            cp -a "$f" "${f}.bak.ally-fg"
+            NEW_BACKUPS+=("${f}.bak.ally-fg")
+        fi
         MODIFIED_FILES+=("$f")
         sed -i -E 's|^([[:space:]]*(blacklist[[:space:]]+amdxdna|install[[:space:]]+amdxdna[[:space:]].*(false|true).*))$|# disabled by xdna-omni: \1|' "$f"
     fi
 done
 
-# 5. Swap amd_iommu=off / iommu=off -> iommu=pt in GRUB defaults (skipping comments, handling comma lists)
+# 5. Swap amd_iommu=off / iommu=off -> iommu=pt in GRUB defaults (skipping comments, looping for adjacent/comma tokens)
 changed_grub=0
 for gf in "${GRUB_STEAMOS}" /etc/default/grub /etc/default/grub.d/*.cfg; do
     [[ -f "$gf" ]] || continue
     if grep -Eq '^[^#]*(^|[[:space:]"'\''])(amd_iommu=([^[:space:]"'\'']*,)?off([,[:space:]"'\'']|$)|iommu=off([[:space:]"'\'']|$))' "$gf"; then
         echo "==> Updating ${gf}: replacing amd_iommu=off / iommu=off with iommu=pt..."
-        # Refresh backup with current pre-edit file (important after SteamOS A/B updates!)
-        cp -a "$gf" "${gf}.bak.ally-fg"
+        # Create backup if missing, OR refresh backup if a SteamOS A/B update restored a clean file (no iommu=pt yet)
+        if [[ ! -f "${gf}.bak.ally-fg" ]]; then
+            cp -a "$gf" "${gf}.bak.ally-fg"
+            NEW_BACKUPS+=("${gf}.bak.ally-fg")
+        elif ! grep -Eq '^[^#]*(^|[[:space:]"'\''])iommu=pt([[:space:]"'\'']|$)' "$gf"; then
+            cp -a "$gf" "${gf}.bak.ally-fg"
+        fi
         MODIFIED_FILES+=("$gf")
         sed -i -E \
             -e '/^[[:space:]]*#/b' \
+            -e ':loop' \
             -e 's/(^|[[:space:]"'\''])amd_iommu=off([[:space:]"'\'']|$)/\1iommu=pt\2/g' \
             -e 's/(^|[[:space:]"'\''])iommu=off([[:space:]"'\'']|$)/\1iommu=pt\2/g' \
             -e 's/(^|[[:space:]"'\''])amd_iommu=off,([^[:space:]"'\'']+)/\1amd_iommu=\2 iommu=pt/g' \
             -e 's/(^|[[:space:]"'\''])amd_iommu=([^[:space:]"'\'']+),off([[:space:]"'\'']|$)/\1amd_iommu=\2 iommu=pt\3/g' \
             -e 's/(^|[[:space:]"'\''])amd_iommu=([^[:space:]"'\'']+),off,([^[:space:]"'\'']+)/\1amd_iommu=\2,\3 iommu=pt/g' \
+            -e 't loop' \
             "$gf"
         changed_grub=1
     fi
@@ -196,6 +220,9 @@ fi
 # 6. Raise RLIMIT_MEMLOCK so amdxdna DMA buffer mmap (64 MB+) succeeds in systemd --user
 echo "==> Writing ${LIMITS_FILE}..."
 mkdir -p "$(dirname "${LIMITS_FILE}")"
+if [[ ! -f "${LIMITS_FILE}" ]]; then
+    CREATED_LIMITS=1
+fi
 cat > "${LIMITS_FILE}" <<'EOF'
 # Allow AMD XDNA 2 NPU driver (amdxdna) to lock DMA buffers for XDNA Omni
 * soft memlock unlimited
@@ -207,7 +234,7 @@ if [[ "${changed_grub}" -eq 1 ]]; then
     regen_grub
     for cfg in /efi/EFI/steamos/grub.cfg /boot/grub/grub.cfg; do
         [[ -f "$cfg" ]] || continue
-        if grep -Eq '(^|[[:space:]])(amd_iommu=([^[:space:]]*,)?off([,[:space:]]|$)|iommu=off([[:space:]]|$))' "$cfg"; then
+        if grep -Eq '(^|[[:space:]"'\''])(amd_iommu=([^[:space:]"'\'']*,)?off([,[:space:]"'\'']|$)|iommu=off([[:space:]"'\'']|$))' "$cfg"; then
             echo "Warning: amd_iommu=off or iommu=off still appears in ${cfg} — check /etc/default/grub*." >&2
         else
             echo "  Verified: amd_iommu=off / iommu=off removed from ${cfg}."

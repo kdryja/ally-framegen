@@ -10,12 +10,12 @@ import tempfile
 
 def compile_spv(compiler: str, src: str, out_spv: str, defines: list[str]) -> list[int]:
     if os.path.basename(compiler) == "glslangValidator":
-        cmd = [compiler, "-V", "--target-env", "vulkan1.2", "-S", "comp"]
+        cmd = [compiler, "-V", "--target-env", "vulkan1.0", "-S", "comp"]
         for d in defines:
             cmd.append(f"-D{d}")
         cmd.extend([src, "-o", out_spv])
     else:
-        cmd = [compiler, "--target-env=vulkan1.2", "-fshader-stage=compute", "-O"]
+        cmd = [compiler, "--target-env=vulkan1.0", "-fshader-stage=compute", "-O"]
         for d in defines:
             cmd.append(f"-D{d}")
         cmd.extend([src, "-o", out_spv])

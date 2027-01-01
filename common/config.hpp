@@ -90,6 +90,56 @@ inline bool parse_bool(const std::string& v, bool fallback) {
     return fallback;
 }
 
+inline bool parse_float_ascii(const std::string& v, float& out) {
+    // Locale-independent ASCII float parser (immune to LC_NUMERIC comma locales like de_DE/pl_PL/fr_FR)
+    const char* p = v.c_str();
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p == '\0') return false;
+    bool neg = false;
+    if (*p == '-') { neg = true; ++p; }
+    else if (*p == '+') { ++p; }
+    bool any_digit = false;
+    double val = 0.0;
+    while (*p >= '0' && *p <= '9') {
+        any_digit = true;
+        val = val * 10.0 + static_cast<double>(*p - '0');
+        ++p;
+    }
+    if (*p == '.') {
+        ++p;
+        double scale = 0.1;
+        while (*p >= '0' && *p <= '9') {
+            any_digit = true;
+            val += static_cast<double>(*p - '0') * scale;
+            scale *= 0.1;
+            ++p;
+        }
+    }
+    if (!any_digit) return false;
+    if (*p == 'e' || *p == 'E') {
+        ++p;
+        bool eneg = false;
+        if (*p == '-') { eneg = true; ++p; }
+        else if (*p == '+') { ++p; }
+        bool any_exp = false;
+        int exp_v = 0;
+        while (*p >= '0' && *p <= '9') {
+            any_exp = true;
+            if (exp_v < 1000) exp_v = exp_v * 10 + (*p - '0');
+            ++p;
+        }
+        if (!any_exp) return false;
+        val *= std::pow(10.0, eneg ? -exp_v : exp_v);
+    }
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p != '\0') return false;
+    if (neg) val = -val;
+    float f = static_cast<float>(val);
+    if (!std::isfinite(f)) return false;
+    out = f;
+    return true;
+}
+
 inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
     if (k == "enabled" || k == "default_enabled") {
         cfg.enabled = parse_bool(v, cfg.enabled);
@@ -126,9 +176,8 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
             cfg.upscale_target = UpscaleTargetCfg::Auto;
         }
     } else if (k == "upscale_sharpness" || k == "sr_sharpness") {
-        char* end = nullptr;
-        float s = std::strtof(v.c_str(), &end);
-        if (end != v.c_str() && std::isfinite(s)) {
+        float s = 0.0f;
+        if (parse_float_ascii(v, s)) {
             if (s > 1.0f) s *= 0.01f; // accept either 0..1 or 0..100
             cfg.upscale_sharpness = std::clamp(s, 0.0f, 1.0f);
         }
@@ -244,16 +293,22 @@ public:
     }
 
     bool poll_reload() {
+        std::string cur_path = config_file_path();
+        bool path_changed = (cur_path != path_);
+        if (path_changed) {
+            path_ = std::move(cur_path);
+            has_file_ = false;
+        }
         struct stat st{};
         if (stat(path_.c_str(), &st) != 0) {
-            if (has_file_) {
+            if (has_file_ || path_changed) {
                 has_file_ = false;
                 cfg_ = load_config(match_keys_);
                 return true;
             }
             return false;
         }
-        if (!has_file_ || st.st_ino != ino_ || st.st_size != size_
+        if (path_changed || !has_file_ || st.st_ino != ino_ || st.st_size != size_
             || st.st_mtim.tv_sec != mtime_sec_ || st.st_mtim.tv_nsec != mtime_nsec_) {
             has_file_ = true;
             ino_ = st.st_ino;
@@ -267,6 +322,7 @@ public:
     }
 
     void reload_now() {
+        path_ = config_file_path();
         struct stat st{};
         if (stat(path_.c_str(), &st) == 0) {
             has_file_ = true;

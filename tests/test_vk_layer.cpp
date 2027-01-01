@@ -56,6 +56,9 @@ uint64_t g_next_sc_handle = 100;
 uint64_t g_next_vk_handle = 2000;
 VkExtent2D g_mock_current_extent = {1280, 720};
 VkResult g_mock_acquire_result = VK_SUCCESS;
+VkResult g_mock_present_result = VK_SUCCESS;
+int g_present_calls = 0;
+int g_destroy_surface_calls = 0;
 int g_created_images = 0;
 int g_destroyed_images = 0;
 int g_created_views = 0;
@@ -218,7 +221,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkGetSwapchainImagesKHR(
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) {
-    return VK_SUCCESS;
+    g_present_calls++;
+    return g_mock_present_result;
+}
+
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroySurfaceKHR(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*) {
+    g_destroy_surface_calls++;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mock_vkDeviceWaitIdle(VkDevice) {
@@ -246,6 +254,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL strict_next_gipa(VkInstance instance, c
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetPhysicalDeviceQueueFamilyProperties);
     if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    if (std::strcmp(name, "vkDestroySurfaceKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroySurfaceKHR);
     if (std::strcmp(name, "vkCreateSwapchainKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateSwapchainKHR);
     if (std::strcmp(name, "vkQueuePresentKHR") == 0)
@@ -341,8 +351,10 @@ int main(int argc, char** argv) {
     auto gipa = ni.pfnGetInstanceProcAddr;
     auto gdpa = ni.pfnGetDeviceProcAddr;
 
-    // 1. Pre-instance & NULL handle safety
+    // 1. Pre-instance & NULL handle safety (Vulkan 1.2+ VUID-vkGetInstanceProcAddr-instance-09007)
     assert(gipa(VK_NULL_HANDLE, "vkCreateInstance") != nullptr);
+    assert(gipa(VK_NULL_HANDLE, "vkCreateDevice") == nullptr);
+    assert(gipa(VK_NULL_HANDLE, "vkGetDeviceProcAddr") == nullptr);
     assert(gipa(VK_NULL_HANDLE, "vkCreateSwapchainKHR") == nullptr);
     assert(gipa(VK_NULL_HANDLE, "vkQueuePresentKHR") == nullptr);
     assert(gdpa(VK_NULL_HANDLE, "vkCreateSwapchainKHR") == nullptr);
@@ -500,7 +512,7 @@ int main(int argc, char** argv) {
     assert(g_all_sc_cis[1].oldSwapchain == VK_NULL_HANDLE);
 
     // 10. VK_EXT_swapchain_maintenance1 present fence: live recreate MUST return VK_SUBOPTIMAL_KHR
-    //     (not VK_ERROR_OUT_OF_DATE_KHR) when QueuePresentKHR succeeded so caller waits on the fence.
+    //     for both VK_SUCCESS and VK_SUBOPTIMAL_KHR from driver, and MUST preserve VK_ERROR_DEVICE_LOST!
     write_cfg(cfg_path, false, false);
     VkSwapchainKHR sc_pf = VK_NULL_HANDLE;
     assert(fnCreateSC(dev_sc, &sc_ci, nullptr, &sc_pf) == VK_SUCCESS);
@@ -521,7 +533,26 @@ int main(int argc, char** argv) {
     pi_pf.swapchainCount = 1;
     pi_pf.pSwapchains = &sc_pf;
     pi_pf.pImageIndices = &img_idx;
+    g_mock_present_result = VK_SUBOPTIMAL_KHR;
     assert(fnPresent(q_gfx, &pi_pf) == VK_SUBOPTIMAL_KHR);
+
+    // Next swapchain: force_recreate MUST NOT overwrite negative errors (DEVICE_LOST / SURFACE_LOST_KHR)
+    write_cfg(cfg_path, false, false);
+    VkSwapchainKHR sc_dl = VK_NULL_HANDLE;
+    assert(fnCreateSC(dev_sc, &sc_ci, nullptr, &sc_dl) == VK_SUCCESS);
+    {
+        std::string tmp_cfg = cfg_path + ".dl";
+        write_cfg(tmp_cfg, true, false);
+        assert(std::rename(tmp_cfg.c_str(), cfg_path.c_str()) == 0);
+    }
+    VkPresentInfoKHR pi_dl = pi_pf;
+    pi_dl.pSwapchains = &sc_dl;
+    g_mock_present_result = VK_ERROR_DEVICE_LOST;
+    assert(fnPresent(q_gfx, &pi_dl) == VK_ERROR_DEVICE_LOST);
+    g_mock_present_result = VK_ERROR_SURFACE_LOST_KHR;
+    assert(fnPresent(q_gfx, &pi_dl) == VK_ERROR_SURFACE_LOST_KHR);
+    g_mock_present_result = VK_SUCCESS;
+    fnDestroySC(dev_sc, sc_dl, nullptr);
     fnDestroySC(dev_sc, sc_pf, nullptr);
 
     // 11. Stereo (imageArrayLayers > 1) and PROTECTED swapchains MUST pass through unmodified
@@ -578,7 +609,63 @@ int main(int argc, char** argv) {
     fnDestroySC(dev_sc, sc_sr, nullptr);
     assert(g_destroyed_images == 3 && g_destroyed_views == 3 && g_free_mem == 3);
 
-    // 13. Config parser hardening: NaN/inf sharpness, ';' comments in app profile, same-second inode change
+    // 12b. Per-surface SR disable isolation + NEVER present UNDEFINED sc_images on failed virtual_sr init
+    {
+        auto fnDestroySurf = reinterpret_cast<PFN_vkDestroySurfaceKHR>(gipa(inst, "vkDestroySurfaceKHR"));
+        assert(fnDestroySurf != nullptr);
+        VkSwapchainCreateInfoKHR sc_bad_ci = sc_sr_ci;
+        sc_bad_ci.surface = reinterpret_cast<VkSurfaceKHR>(2);
+        VkSwapchainKHR sc_bad = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_bad_ci, nullptr, &sc_bad) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+
+        // Present on compute-only queue q_comp: init_sr_gpu fails -> MUST return OUT_OF_DATE WITHOUT calling QueuePresentKHR!
+        int pres_before = g_present_calls;
+        VkPresentInfoKHR pi_bad{};
+        pi_bad.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi_bad.swapchainCount = 1;
+        pi_bad.pSwapchains = &sc_bad;
+        pi_bad.pImageIndices = &img_idx;
+        assert(fnPresent(q_comp, &pi_bad) == VK_ERROR_OUT_OF_DATE_KHR);
+        assert(g_present_calls == pres_before);
+        // Second in-flight frame before recreate MUST ALSO NOT present UNDEFINED sc_images!
+        assert(fnPresent(q_comp, &pi_bad) == VK_ERROR_OUT_OF_DATE_KHR);
+        assert(g_present_calls == pres_before);
+
+        // Primary surface (1) MUST NOT be poisoned by secondary surface (2)!
+        VkSwapchainKHR sc_good = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_sr_ci, nullptr, &sc_good) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+
+        // Recreate on failing surface (2) cleanly falls back to LR 1280x720 (no infinite recreate loop)
+        VkSwapchainKHR sc_bad2 = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_bad_ci, nullptr, &sc_bad2) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1280 && g_last_sc_ci.imageExtent.height == 720);
+
+        fnDestroySC(dev_sc, sc_bad, nullptr);
+        fnDestroySC(dev_sc, sc_bad2, nullptr);
+        fnDestroySC(dev_sc, sc_good, nullptr);
+
+        // Destroying surface (2) clears the per-surface disable latch so future surface handle reuse works!
+        fnDestroySurf(inst, reinterpret_cast<VkSurfaceKHR>(2), nullptr);
+        assert(g_destroy_surface_calls == 1);
+        VkSwapchainKHR sc_reused = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_bad_ci, nullptr, &sc_reused) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+        fnDestroySC(dev_sc, sc_reused, nullptr);
+    }
+
+    // 13. Config parser hardening: NaN/inf sharpness, locale-independent ASCII float parsing,
+    //     ';' comments in app profile, same-second inode change
+    {
+        float f_out = -1.0f;
+        assert(allyfg::parse_float_ascii("0.35", f_out) && f_out > 0.34f && f_out < 0.36f);
+        assert(allyfg::parse_float_ascii("75", f_out) && f_out > 74.9f && f_out < 75.1f);
+        assert(allyfg::parse_float_ascii("0.5e0", f_out) && f_out > 0.49f && f_out < 0.51f);
+        assert(!allyfg::parse_float_ascii("0,35", f_out));
+        assert(!allyfg::parse_float_ascii("NaN", f_out));
+        assert(!allyfg::parse_float_ascii("inf", f_out));
+    }
     {
         std::ofstream f(cfg_path);
         f << "[global]\n"
@@ -622,6 +709,6 @@ int main(int argc, char** argv) {
 
     dlclose(dl);
     unlink(cfg_path.c_str());
-    std::printf("PASS: all 13 Vulkan layer spec, WSI, config & coexistence tests succeeded!\n");
+    std::printf("PASS: all 16 Vulkan layer spec, WSI, per-surface SR, locale-config & coexistence tests succeeded!\n");
     return 0;
 }

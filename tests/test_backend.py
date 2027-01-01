@@ -8,6 +8,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "plugin"))
@@ -332,6 +333,106 @@ class TestDistroPortability(unittest.TestCase):
             (0x20, 0o0, 0xFFFFFFFF),
         ])
         self.assertFalse(plugin_main._parse_posix_acl_rw(acl_masked, 1000, {1000}, 990))
+
+    def test_user_can_rw_device_falls_through_when_os_access_false(self):
+        # Decky Loader drops to uid=1000 WITHOUT initgroups(), so os.access() returns False
+        # for root:render 0660 devices even when the user is in the `render` group in /etc/group!
+        with tempfile.TemporaryDirectory() as td:
+            dev = os.path.join(td, "accel0")
+            open(dev, "wb").close()
+            fake_st = os.stat_result((0o020660, 1, 1, 1, 0, 990, 0, 0, 0, 0))
+            fake_pw = types.SimpleNamespace(pw_name="deck", pw_gid=1000)
+            fake_gr = types.SimpleNamespace(gr_name="render", gr_gid=990, gr_mem=["deck"])
+            with (
+                mock.patch("os.getuid", return_value=1000),
+                mock.patch("os.access", return_value=False),
+                mock.patch("os.stat", return_value=fake_st),
+                mock.patch("pwd.getpwuid", return_value=fake_pw),
+                mock.patch("grp.getgrall", return_value=[fake_gr]),
+                mock.patch("os.getxattr", side_effect=OSError("no xattr")),
+            ):
+                self.assertTrue(plugin_main._user_can_rw_device(dev, uid=None))
+
+    def test_parse_systemd_show_reversed_dbus_order(self):
+        # systemd emits ActiveState (Unit interface) BEFORE MainPID (Service interface)
+        props = plugin_main._parse_systemd_show_props("ActiveState=active\nMainPID=4242\n")
+        self.assertEqual(props["ActiveState"], "active")
+        self.assertEqual(props["MainPID"], "4242")
+
+    def test_deb_span_and_tar_comp_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            deb = os.path.join(td, "sample.deb")
+            payload = b"hello-tar-payload"
+            raw = self._build_ar([("debian-binary", b"2.0\n"), ("data.tar.zst", payload)])
+            with open(deb, "wb") as f:
+                f.write(raw)
+            name, off, sz = plugin_main._find_deb_data_tar_span(deb)
+            self.assertEqual(name, "data.tar.zst")
+            self.assertEqual(sz, len(payload))
+            with open(deb, "rb") as f:
+                f.seek(off)
+                self.assertEqual(f.read(sz), payload)
+            self.assertEqual(plugin_main._tar_comp_flags("data.tar.zst"), ("--zstd",))
+            self.assertEqual(plugin_main._tar_comp_flags("data.tar.xz"), ("-J",))
+            self.assertEqual(plugin_main._tar_comp_flags("data.tar.gz"), ("-z",))
+
+    def test_autostart_allowed_during_bench_and_benching_exposed(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_settings = plugin_main.SETTINGS_PATH
+            orig_cfg_dir = plugin_main.CONFIG_DIR
+            orig_cfg_path = plugin_main.CONFIG_PATH
+            try:
+                plugin_main.SETTINGS_PATH = os.path.join(td, "settings.json")
+                plugin_main.CONFIG_DIR = td
+                plugin_main.CONFIG_PATH = os.path.join(td, "config.ini")
+                plugin = plugin_main.Plugin()
+                plugin._benching = True
+                st = asyncio.run(plugin.daemon_control("autostart_off", None))
+                self.assertTrue(st["benching"])
+                self.assertFalse(st["daemon"]["autostart"])
+            finally:
+                plugin_main.SETTINGS_PATH = orig_settings
+                plugin_main.CONFIG_DIR = orig_cfg_dir
+                plugin_main.CONFIG_PATH = orig_cfg_path
+
+    def test_user_can_rw_device_dac_group_precedence(self):
+        # Linux generic_permission(): owning group bits (0o000) override other bits (0o006)
+        with tempfile.TemporaryDirectory() as td:
+            dev = os.path.join(td, "accel0")
+            open(dev, "wb").close()
+            fake_st = os.stat_result((0o020606, 1, 1, 1, 0, 990, 0, 0, 0, 0))
+            fake_pw = types.SimpleNamespace(pw_name="deck", pw_gid=1000)
+            fake_gr = types.SimpleNamespace(gr_name="render", gr_gid=990, gr_mem=["deck"])
+            with (
+                mock.patch("os.getuid", return_value=1000),
+                mock.patch("os.access", return_value=False),
+                mock.patch("os.stat", return_value=fake_st),
+                mock.patch("pwd.getpwuid", return_value=fake_pw),
+                mock.patch("grp.getgrall", return_value=[fake_gr]),
+                mock.patch("os.getxattr", side_effect=OSError("no xattr")),
+            ):
+                self.assertFalse(plugin_main._user_can_rw_device(dev, uid=None))
+
+    def test_run_bench_clears_benching_if_daemon_restart_raises(self):
+        plugin = plugin_main.Plugin()
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = mock.AsyncMock(return_value=(b"XDNA-VFI: 1.9 ms\n", b""))
+        with (
+            mock.patch("os.path.isfile", return_value=True),
+            mock.patch.object(plugin, "_has_runtime", return_value=True),
+            mock.patch.object(plugin, "_has_npu_models", return_value=True),
+            mock.patch.object(plugin, "_has_xdna_model", return_value=True),
+            mock.patch.object(plugin, "_daemon_running", return_value=(True, 1234)),
+            mock.patch.object(plugin, "_stop_daemon_sync"),
+            mock.patch.object(plugin, "_start_daemon_sync", side_effect=PermissionError("log denied")),
+            mock.patch.object(plugin, "_build_state", return_value={"benching": False}),
+            mock.patch("os.path.exists", return_value=False),
+            mock.patch("asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)),
+        ):
+            asyncio.run(plugin.run_bench(None))
+            self.assertFalse(plugin._benching)
+            self.assertEqual(plugin._bench_result, "XDNA-VFI: 1.9 ms")
 
 
 if __name__ == "__main__":
