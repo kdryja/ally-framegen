@@ -182,7 +182,9 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
             cfg.upscale_sharpness = std::clamp(s, 0.0f, 1.0f);
         }
     } else if (k == "split_screen" || k == "split") {
-        cfg.split_screen = parse_bool(v, cfg.split_screen);
+        // Retired from QAM UI; ignore legacy config.ini entries so upgraded users never get stuck
+        // with a split bar (dev env var ALLY_FG_SPLIT=1 still works below).
+        cfg.split_screen = false;
     } else if (k == "debug_log" || k == "debug") {
         cfg.debug_log = parse_bool(v, cfg.debug_log);
     }
@@ -255,7 +257,7 @@ inline Config load_config(const std::vector<std::string>& match_keys) {
     if (const char* e = std::getenv("ALLY_SR_NPU"))          apply_kv(cfg, "upscale_npu", e);
     if (const char* e = std::getenv("ALLY_SR_TARGET"))       apply_kv(cfg, "upscale_target", e);
     if (const char* e = std::getenv("ALLY_SR_SHARPNESS"))    apply_kv(cfg, "upscale_sharpness", e);
-    if (const char* e = std::getenv("ALLY_FG_SPLIT"))        apply_kv(cfg, "split_screen", e);
+    if (const char* e = std::getenv("ALLY_FG_SPLIT"))        cfg.split_screen = parse_bool(e, false);
     if (const char* e = std::getenv("ALLY_FG_DEBUG"))        apply_kv(cfg, "debug_log", e);
     return cfg;
 }

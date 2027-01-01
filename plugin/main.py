@@ -200,7 +200,8 @@ def _parse_val(k, v):
             sv *= 0.01
         return "upscale_sharpness", round(max(0.0, min(1.0, sv)), 3)
     if kl in ("split_screen", "split"):
-        return "split_screen", vl in ("1", "true", "yes", "on")
+        # Retired from QAM UI; coerce legacy config.ini values off so upgraded users aren't stuck
+        return "split_screen", False
     return None, None
 
 
@@ -260,7 +261,7 @@ def _write_all_configs(gcfg, apps):
         lines.append(f"[app:{gid}]")
         for key in (
             "enabled", "multiplier", "async_npu", "hud_lock", "present_mode", "model", "edge_bilateral",
-            "upscale_enabled", "upscale_npu", "upscale_target", "upscale_sharpness", "split_screen",
+            "upscale_enabled", "upscale_npu", "upscale_target", "upscale_sharpness",
         ):
             if key not in acfg:
                 continue
@@ -315,7 +316,7 @@ def _apply_patch(target, patch):
             sv *= 0.01
         target["upscale_sharpness"] = round(max(0.0, min(1.0, sv)), 3)
     if "split_screen" in patch:
-        target["split_screen"] = bool(patch["split_screen"])
+        target["split_screen"] = False
 
 
 def _copy_if_newer(src, dst, mode):

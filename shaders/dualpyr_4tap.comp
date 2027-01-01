@@ -104,10 +104,10 @@ void compute_bilateral_2x2(
     float e01 = om_a * dot(d0_01, d0_01) + a * dot(d1_01, d1_01);
     float e11 = om_a * dot(d0_11, d0_11) + a * dot(d1_11, d1_11);
 
-    float w00 = (1.0 - fr.x) * (1.0 - fr.y) * max(exp(-e00 * 28.0), 0.015);
-    float w10 = fr.x         * (1.0 - fr.y) * max(exp(-e10 * 28.0), 0.015);
-    float w01 = (1.0 - fr.x) * fr.y         * max(exp(-e01 * 28.0), 0.015);
-    float w11 = fr.x         * fr.y         * max(exp(-e11 * 28.0), 0.015);
+    float w00 = (1.0 - fr.x) * (1.0 - fr.y) * max(exp(-e00 * 48.0), 0.002);
+    float w10 = fr.x         * (1.0 - fr.y) * max(exp(-e10 * 48.0), 0.002);
+    float w01 = (1.0 - fr.x) * fr.y         * max(exp(-e01 * 48.0), 0.002);
+    float w11 = fr.x         * fr.y         * max(exp(-e11 * 48.0), 0.002);
 
     float inv_sum = 1.0 / max(w00 + w10 + w01 + w11, 1e-5);
     bw = vec4(w00, w10, w01, w11) * inv_sum;
@@ -145,12 +145,91 @@ void main() {
 
         ivec2 p00 = ivec2(0), p10 = ivec2(0), p01 = ivec2(0), p11 = ivec2(0);
         vec4 bw = vec4(1.0, 0.0, 0.0, 0.0);
+        bool snap_win = false;
+        ivec2 p_win = ivec2(0);
+        vec4 flA = vec4(0.0);
+        bool flA_ready = false;
+
+        vec2 sc0 = XDNA_UV_SCALE * a;
+        vec2 sc1 = XDNA_UV_SCALE * om_a;
+
         if (edge_bilat) {
             ivec2 fsz = textureSize(t2, 0);
             compute_bilateral_2x2(uv, a, raw0, raw1, fsz, p00, p10, p01, p11, bw);
+
+            // Fetch Layer-A 2x2 flow neighbors once and detect sharp motion discontinuities
+            // (e.g., held first-person viewmodel / weapon silhouette against a fast-moving background).
+            vec4 f00 = texelFetch(t2, p00, 0);
+            vec4 f10 = texelFetch(t2, p10, 0);
+            vec4 f01 = texelFetch(t2, p01, 0);
+            vec4 f11 = texelFetch(t2, p11, 0);
+
+            vec4 d01 = f00 - f10;
+            vec4 d02 = f00 - f01;
+            vec4 d03 = f00 - f11;
+            vec4 d12 = f10 - f01;
+            float max_diff_sq = max(
+                max(dot(d01.xy, d01.xy) + dot(d01.zw, d01.zw),
+                    dot(d02.xy, d02.xy) + dot(d02.zw, d02.zw)),
+                max(dot(d03.xy, d03.xy) + dot(d03.zw, d03.zw),
+                    dot(d12.xy, d12.xy) + dot(d12.zw, d12.zw))
+            );
+
+            // Motion-boundary cell (> ~3.2 px 1080p jump across one 6x6 flow cell):
+            // Never linearly average incompatible foreground/background flows — select coherently
+            // between the bilateral-best and opposing motion neighbor via full-res photometric match.
+            if (max_diff_sq > 1.44) {
+                ivec2 pts[4] = ivec2[4](p00, p10, p01, p11);
+                vec4  fls[4] = vec4[4](f00, f10, f01, f11);
+                float wts[4] = float[4](bw.x, bw.y, bw.z, bw.w);
+
+                int idx_best = 0;
+                if (wts[1] > wts[idx_best]) idx_best = 1;
+                if (wts[2] > wts[idx_best]) idx_best = 2;
+                if (wts[3] > wts[idx_best]) idx_best = 3;
+
+                vec4 fl_best = fls[idx_best];
+                int idx_alt = idx_best;
+                float best_sep = -1.0;
+                for (int k = 0; k < 4; ++k) {
+                    vec4 df = fls[k] - fl_best;
+                    float sep = dot(df.xy, df.xy) + dot(df.zw, df.zw);
+                    if (sep > best_sep) {
+                        best_sep = sep;
+                        idx_alt = k;
+                    }
+                }
+
+                int idx_win = idx_best;
+                if (idx_alt != idx_best) {
+                    vec4 fl_alt = fls[idx_alt];
+                    vec3 a0 = clamp(textureLod(t0, sat2(uv + fl_best.xy * sc0), 0.0).rgb, vec3(0.0), vec3(1.0));
+                    vec3 a1 = clamp(textureLod(t1, sat2(uv + fl_best.zw * sc1), 0.0).rgb, vec3(0.0), vec3(1.0));
+                    vec3 db = abs(a0 - a1);
+                    float err_best = (db.r + db.g + db.b) * 0.3333333;
+
+                    vec3 b0 = clamp(textureLod(t0, sat2(uv + fl_alt.xy * sc0), 0.0).rgb, vec3(0.0), vec3(1.0));
+                    vec3 b1 = clamp(textureLod(t1, sat2(uv + fl_alt.zw * sc1), 0.0).rgb, vec3(0.0), vec3(1.0));
+                    vec3 da = abs(b0 - b1);
+                    float err_alt = (da.r + da.g + da.b) * 0.3333333;
+
+                    if (err_alt + 0.015 < err_best && err_alt < 0.14) {
+                        idx_win = idx_alt;
+                    }
+                }
+
+                snap_win = true;
+                p_win = pts[idx_win];
+                flA = fls[idx_win];
+                flA_ready = true;
+            } else {
+                flA = f00 * bw.x + f10 * bw.y + f01 * bw.z + f11 * bw.w;
+                flA_ready = true;
+            }
         }
 
-        vec4 lg = edge_bilat ? fetch_bilat(t4, p00, p10, p01, p11, bw) : textureLod(t4, uv, 0.0);
+        vec4 lg = snap_win ? texelFetch(t4, p_win, 0)
+                           : (edge_bilat ? fetch_bilat(t4, p00, p10, p01, p11, bw) : textureLod(t4, uv, 0.0));
         float mx = max(max(lg.x, lg.y), max(lg.z, lg.w));
         vec4 e = exp(lg - mx);
 
@@ -162,17 +241,20 @@ void main() {
         w0a *= inv_sum; w1a *= inv_sum;
         w0b *= inv_sum; w1b *= inv_sum;
 
-        vec4 aux = edge_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : textureLod(t8, uv, 0.0);
+        vec4 aux = snap_win ? texelFetch(t8, p_win, 0)
+                            : (edge_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : textureLod(t8, uv, 0.0));
         vec2 quad_uv = aux.xy * XDNA_UV_SCALE * (a * om_a);
 
-        vec2 sc0 = XDNA_UV_SCALE * a;
-        vec2 sc1 = XDNA_UV_SCALE * om_a;
-
-        vec3 acc = vec3(0.0);
-        float w_acc = 0.0;
+        vec3 colA = vec3(0.0);
+        float wA = 0.0;
+        float derrA = 0.0;
+        bool hasA = false;
+        bool hasErrA = false;
 
         if (w0a + w1a > 0.005) {
-            vec4 flA = edge_bilat ? fetch_bilat(t2, p00, p10, p01, p11, bw) : textureLod(t2, uv, 0.0);
+            if (!flA_ready) {
+                flA = textureLod(t2, uv, 0.0);
+            }
             vec2 uv0a = sat2(uv + flA.xy * sc0 + quad_uv);
             vec2 uv1a = sat2(uv + flA.zw * sc1 + quad_uv);
             bool u0 = (w0a > 0.005);
@@ -182,13 +264,48 @@ void main() {
             float wa0 = u0 ? w0a : 0.0;
             float wa1 = u1 ? w1a : 0.0;
 
-            if (hud_lock && u0 && u1) {
+            if (u0 && u1) {
+                hasErrA = true;
                 vec3 c0_c = clamp(c0a, vec3(0.0), vec3(1.0));
                 vec3 c1_c = clamp(c1a, vec3(0.0), vec3(1.0));
                 vec3 dv = abs(c0_c - c1_c);
-                float derr = (dv.r + dv.g + dv.b) * 0.3333333;
-                if (derr > 0.06) {
-                    float eg = sat((derr - 0.06) * 20.0);
+                derrA = (dv.r + dv.g + dv.b) * 0.3333333;
+
+                // Source-flow consistency (occlusion rejection): verify that the sampled source
+                // pixels at uv0a / uv1a actually move with flA rather than belonging to a different
+                // depth layer (e.g., held screwdriver vs moving wall). Kills low-contrast ghosts!
+                if (derrA > 0.035) {
+                    vec2 f_at_0 = textureLod(t2, uv0a, 0.0).xy;
+                    vec2 f_at_1 = textureLod(t2, uv1a, 0.0).zw;
+                    float fc0 = length(f_at_0 - flA.xy);
+                    float fc1 = length(f_at_1 - flA.zw);
+                    float fc_gap = abs(fc0 - fc1);
+                    if (fc_gap > 0.8) {
+                        float occ_w = sat((derrA - 0.035) * 18.0) * sat((fc_gap - 0.8) * 0.65);
+                        if (fc0 > fc1) {
+                            wa0 *= (1.0 - occ_w);
+                        } else {
+                            wa1 *= (1.0 - occ_w);
+                        }
+                    }
+                }
+
+                // Disocclusion anti-ghosting: when warped t0 and t1 strongly disagree, never leave
+                // a 50/50 translucent ghost — commit cleanly to the dominant occlusion side (or the
+                // temporally closer frame when logits are neutral).
+                if (derrA > 0.055) {
+                    float sharpen = sat((derrA - 0.055) * 12.0);
+                    float dom_gap = abs(wa0 - wa1) / max(wa0 + wa1, 1e-4);
+                    bool pick0 = (dom_gap > 0.02) ? (wa0 > wa1) : (a < 0.5);
+                    if (pick0) {
+                        wa1 *= (1.0 - sharpen);
+                    } else {
+                        wa0 *= (1.0 - sharpen);
+                    }
+                }
+
+                if (hud_lock && derrA > 0.06) {
+                    float eg = sat((derrA - 0.06) * 20.0);
                     vec3 s0_t1 = clamp(textureLod(t1, uv0a, 0.0).rgb, vec3(0.0), vec3(1.0));
                     vec3 s1_t0 = clamp(textureLod(t0, uv1a, 0.0).rgb, vec3(0.0), vec3(1.0));
                     vec3 d0_c  = textureLod(td0, uv0a, 0.0).rgb;
@@ -203,30 +320,139 @@ void main() {
                     wa1 *= (1.0 - g1);
                 }
             }
-            acc += c0a * wa0 + c1a * wa1;
-            w_acc += wa0 + wa1;
-        }
-
-        if (w0b + w1b > 0.005) {
-            vec4 flB = edge_bilat ? fetch_bilat(t3, p00, p10, p01, p11, bw) : textureLod(t3, uv, 0.0);
-            if (w0b > 0.005) {
-                acc += textureLod(t0, sat2(uv + flB.xy * sc0 + quad_uv), 0.0).rgb * w0b;
-                w_acc += w0b;
-            }
-            if (w1b > 0.005) {
-                acc += textureLod(t1, sat2(uv + flB.zw * sc1 + quad_uv), 0.0).rgb * w1b;
-                w_acc += w1b;
+            wA = wa0 + wa1;
+            if (wA > 1e-4) {
+                colA = (c0a * wa0 + c1a * wa1) / wA;
+                hasA = true;
             }
         }
 
-        out_col = (w_acc > 1e-4) ? (acc / w_acc) : raw1;
+        // Evaluate Layer B when weighted by softmax OR as a backup motion hypothesis when Layer A
+        // has high warp disagreement (e.g., thin held weapon where Layer A tracked the background).
+        vec3 colB = vec3(0.0);
+        float wB = 0.0;
+        float derrB = 1.0;
+        bool hasB = false;
+        bool hasErrB = false;
+        bool evalB = (w0b + w1b > 0.005) || (hasErrA && derrA > 0.08);
+        if (evalB) {
+            vec4 flB = snap_win ? texelFetch(t3, p_win, 0)
+                                : (edge_bilat ? fetch_bilat(t3, p00, p10, p01, p11, bw) : textureLod(t3, uv, 0.0));
+            vec2 uv0b = sat2(uv + flB.xy * sc0 + quad_uv);
+            vec2 uv1b = sat2(uv + flB.zw * sc1 + quad_uv);
+            bool backupB = (w0b + w1b <= 0.005);
+            bool u0b = backupB || (w0b > 0.005);
+            bool u1b = backupB || (w1b > 0.005);
+            vec3 c0b = u0b ? textureLod(t0, uv0b, 0.0).rgb : vec3(0.0);
+            vec3 c1b = u1b ? textureLod(t1, uv1b, 0.0).rgb : vec3(0.0);
+            float wb0 = backupB ? om_a : (u0b ? w0b : 0.0);
+            float wb1 = backupB ? a    : (u1b ? w1b : 0.0);
+
+            if (u0b && u1b) {
+                hasErrB = true;
+                vec3 c0b_c = clamp(c0b, vec3(0.0), vec3(1.0));
+                vec3 c1b_c = clamp(c1b, vec3(0.0), vec3(1.0));
+                vec3 dvb = abs(c0b_c - c1b_c);
+                derrB = (dvb.r + dvb.g + dvb.b) * 0.3333333;
+
+                if (!backupB && derrB > 0.035) {
+                    vec2 fb_at_0 = textureLod(t3, uv0b, 0.0).xy;
+                    vec2 fb_at_1 = textureLod(t3, uv1b, 0.0).zw;
+                    float fcb0 = length(fb_at_0 - flB.xy);
+                    float fcb1 = length(fb_at_1 - flB.zw);
+                    float fcb_gap = abs(fcb0 - fcb1);
+                    if (fcb_gap > 0.8) {
+                        float occ_wb = sat((derrB - 0.035) * 18.0) * sat((fcb_gap - 0.8) * 0.65);
+                        if (fcb0 > fcb1) {
+                            wb0 *= (1.0 - occ_wb);
+                        } else {
+                            wb1 *= (1.0 - occ_wb);
+                        }
+                    }
+                }
+
+                if (!backupB && derrB > 0.055) {
+                    float sharpenB = sat((derrB - 0.055) * 12.0);
+                    float gapB = abs(wb0 - wb1) / max(wb0 + wb1, 1e-4);
+                    bool pick0b = (gapB > 0.02) ? (wb0 > wb1) : (a < 0.5);
+                    if (pick0b) {
+                        wb1 *= (1.0 - sharpenB);
+                    } else {
+                        wb0 *= (1.0 - sharpenB);
+                    }
+                }
+            } else {
+                derrB = 0.0;
+            }
+
+            if (backupB) {
+                // Only promote backup Layer B when it is clearly more photometrically consistent than Layer A
+                if (derrB + 0.025 < derrA && derrB < 0.08) {
+                    colB = c0b * om_a + c1b * a;
+                    wB = 1.0;
+                    hasB = true;
+                    hasA = false;
+                }
+            } else {
+                wB = wb0 + wb1;
+                if (wB > 1e-4) {
+                    colB = (c0b * wb0 + c1b * wb1) / wB;
+                    hasB = true;
+                }
+            }
+        }
+
+        // Combine Layer A and Layer B coherently: never 50/50 ghost-blend two disagreeing motion layers.
+        float win_derr = 0.0;
+        if (hasA && hasB) {
+            vec3 ab_v = abs(clamp(colA, vec3(0.0), vec3(1.0)) - clamp(colB, vec3(0.0), vec3(1.0)));
+            float ab_diff = (ab_v.r + ab_v.g + ab_v.b) * 0.3333333;
+            float sep_w = sat((ab_diff - 0.06) * 14.0);
+            bool preferB = (hasErrA && hasErrB && abs(derrA - derrB) > 0.02)
+                ? (derrB < derrA)
+                : (wB > wA);
+            float eA = preferB ? wA * (1.0 - sep_w) : wA;
+            float eB = preferB ? wB : wB * (1.0 - sep_w);
+            float es = max(eA + eB, 1e-4);
+            out_col = (colA * eA + colB * eB) / es;
+            win_derr = ((hasErrA ? derrA : 0.0) * eA + (hasErrB ? derrB : 0.0) * eB) / es;
+        } else if (hasA) {
+            out_col = colA;
+            win_derr = hasErrA ? derrA : 0.0;
+        } else if (hasB) {
+            out_col = colB;
+            win_derr = hasErrB ? derrB : 0.0;
+        } else {
+            out_col = raw1;
+            win_derr = 0.0;
+        }
+
+        // Warp-failure static recovery: if warped t0 and t1 strongly disagree (failed/spilled flow)
+        // while this exact 1080p pixel was genuinely stationary between t0 and t1 (e.g., held tool /
+        // weapon / cockpit edge touched by background flow), snap cleanly to the unghosted pixel.
+        // Moving objects with valid flow have win_derr ~ 0 and are completely untouched.
+        if (win_derr > 0.05) {
+            vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
+            vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
+            vec3 re_v = abs(r0_c - r1_c);
+            float raw_err = (re_v.r + re_v.g + re_v.b) * 0.3333333;
+            if (raw_err < 0.04) {
+                float rec_w = sat((win_derr - 0.05) * 15.0) * sat((0.04 - raw_err) * 40.0);
+                out_col = mix(out_col, mix(raw0, raw1, a), rec_w);
+            }
+        }
 
         if (hud_lock) {
-            // Apply learned HUD/UI mask (protects bars, minimaps, translucent boxes & text)
+            // Apply learned HUD/UI mask ONLY on genuinely static pixels (prevents double-exposure
+            // blur on swaying first-person weapons/tools while keeping bars, text & minimaps locked).
             if (aux.z > 0.30) {
-                float ui_w = smoothstep(0.30, 0.80, aux.z);
-                vec3 static_ref = mix(raw0, raw1, a);
-                out_col = mix(out_col, static_ref, ui_w);
+                vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
+                vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
+                vec3 re_v = abs(r0_c - r1_c);
+                float raw_err = (re_v.r + re_v.g + re_v.b) * 0.3333333;
+                float static_ok = sat((0.06 - raw_err) * 25.0);
+                float ui_w = smoothstep(0.30, 0.80, aux.z) * static_ok;
+                out_col = mix(out_col, raw1, ui_w);
             }
             // Plus 1:1 full-res thin crosshair / 1px HUD lock
             out_col = lock_thin_static_hud(out_col, uv, raw0, raw1);

@@ -66,7 +66,7 @@ class TestConfigBackend(unittest.TestCase):
         self.assertEqual(plugin_main._parse_val("upscale_sharpness", "0.5"), ("upscale_sharpness", 0.5))
         self.assertEqual(plugin_main._parse_val("upscale_sharpness", "75"), ("upscale_sharpness", 0.75))
         self.assertEqual(plugin_main._parse_val("upscale_sharpness", "-5"), ("upscale_sharpness", 0.0))
-        self.assertEqual(plugin_main._parse_val("split_screen", "1"), ("split_screen", True))
+        self.assertEqual(plugin_main._parse_val("split_screen", "1"), ("split_screen", False))
         self.assertEqual(plugin_main._parse_val("split", "off"), ("split_screen", False))
 
     def test_global_and_per_game_overrides(self):
@@ -85,7 +85,7 @@ class TestConfigBackend(unittest.TestCase):
         self.assertFalse(st_game["config"]["upscale_npu"])
         self.assertEqual(st_game["config"]["upscale_target"], "1440p")
         self.assertAlmostEqual(st_game["config"]["upscale_sharpness"], 0.65)
-        self.assertTrue(st_game["config"]["split_screen"])
+        self.assertFalse(st_game["config"]["split_screen"])
         self.assertFalse(st_game["global_config"]["enabled"])
         self.assertFalse(st_game["global_config"]["upscale_enabled"])
         self.assertTrue(st_game["global_config"]["upscale_npu"])
