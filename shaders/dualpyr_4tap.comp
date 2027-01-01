@@ -1,9 +1,9 @@
 #version 450
-// Ally FrameGen — Unified 4-Tap Dual-Layer Softmax Compute Shader
+// XDNA Omni — Unified 4-Tap Dual-Layer Softmax Compute Shader
 // Supports:
-//   - XDNA-VFI v1 (512x288->256x144 native 16:9, quadratic 3x/4x curvature, learned HUD/UI mask)
-//   - DualPyr v4-Fast (384x256->192x128)
-//   - 4-Tap Joint Bilateral Edge-Aware Flow Upsampling (eliminates silhouette flow bleed on both models)
+//   - XDNA-Omni v1 (320x180 native 16:9 fused SR+FG flow, quadratic 3x/4x curvature, learned HUD/UI mask)
+//   - XDNA-VFI v1  (256x144 native 16:9 flow, quadratic 3x/4x curvature, learned HUD/UI mask)
+//   - 4-Tap Joint Bilateral Edge-Aware Flow Upsampling (eliminates silhouette flow bleed)
 // Clean-room GLSL 450 implementation (MIT License)
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -30,9 +30,7 @@ layout(push_constant) uniform Push {
     uint  uFlags; // bit0=fg_on, bit1=hud_lock, bit2=split_screen, bit3=is_xdna, bit4=edge_bilateral
 } pc;
 
-const vec2  DP_UV_SCALE   = vec2(64.0 / 384.0, 64.0 / 256.0);
 const vec2  XDNA_UV_SCALE = vec2(1.0 / 512.0,  1.0 / 288.0);
-const float DP_SOFTMAX_T  = 2.0;
 
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 vec2  sat2(vec2 v) { return clamp(v, vec2(0.0), vec2(1.0)); }
@@ -127,7 +125,6 @@ void main() {
     bool fg_on      = (pc.uFlags & 1u)  != 0u;
     bool hud_lock   = (pc.uFlags & 2u)  != 0u;
     bool split_on   = (pc.uFlags & 4u)  != 0u;
-    bool is_xdna    = (pc.uFlags & 8u)  != 0u;
     bool edge_bilat = (pc.uFlags & 16u) != 0u;
 
     bool raw_side = (!fg_on) || (split_on && uv.x > 0.5);
@@ -149,9 +146,6 @@ void main() {
         }
 
         vec4 lg = edge_bilat ? fetch_bilat(t4, p00, p10, p01, p11, bw) : textureLod(t4, uv, 0.0);
-        if (!is_xdna) {
-            lg *= DP_SOFTMAX_T;
-        }
         float mx = max(max(lg.x, lg.y), max(lg.z, lg.w));
         vec4 e = exp(lg - mx);
 
@@ -163,15 +157,11 @@ void main() {
         w0a *= inv_sum; w1a *= inv_sum;
         w0b *= inv_sum; w1b *= inv_sum;
 
-        vec4 aux = vec4(0.0);
-        vec2 quad_uv = vec2(0.0);
-        if (is_xdna) {
-            aux = edge_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : textureLod(t8, uv, 0.0);
-            quad_uv = aux.xy * XDNA_UV_SCALE * (a * om_a);
-        }
+        vec4 aux = edge_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : textureLod(t8, uv, 0.0);
+        vec2 quad_uv = aux.xy * XDNA_UV_SCALE * (a * om_a);
 
-        vec2 sc0 = is_xdna ? (XDNA_UV_SCALE * a)        : (DP_UV_SCALE * (2.0 * a));
-        vec2 sc1 = is_xdna ? (XDNA_UV_SCALE * om_a)     : (DP_UV_SCALE * (2.0 * om_a));
+        vec2 sc0 = XDNA_UV_SCALE * a;
+        vec2 sc1 = XDNA_UV_SCALE * om_a;
 
         vec3 acc = vec3(0.0);
         float w_acc = 0.0;
@@ -225,8 +215,8 @@ void main() {
         out_col = (w_acc > 1e-4) ? (acc / w_acc) : raw1;
 
         if (hud_lock) {
-            // Apply XDNA-VFI's learned HUD/UI mask (protects bars, minimaps, translucent boxes & text)
-            if (is_xdna && aux.z > 0.30) {
+            // Apply learned HUD/UI mask (protects bars, minimaps, translucent boxes & text)
+            if (aux.z > 0.30) {
                 float ui_w = smoothstep(0.30, 0.80, aux.z);
                 vec3 static_ref = mix(raw0, raw1, a);
                 out_col = mix(out_col, static_ref, ui_w);

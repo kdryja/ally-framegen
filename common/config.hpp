@@ -18,8 +18,7 @@ enum class PresentModeCfg : uint32_t {
 };
 
 enum class ModelCfg : uint32_t {
-    XdnaVfi = 0, // Custom single-pass 512x288->256x144 XDNA-VFI v1 (~6.6 ms, 16:9, quadratic 3x/4x)
-    DualPyr = 1, // sdil87 DualPyr v4-Fast (384x256->192x128, ~13 ms)
+    XdnaVfi = 0, // Custom single-pass XDNA-VFI v1 / XDNA-Omni v1 (native 16:9, quadratic 3x/4x)
 };
 
 enum class UpscaleTargetCfg : uint32_t {
@@ -94,10 +93,8 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
                                ? PresentModeCfg::Game
                                : PresentModeCfg::Fifo;
     } else if (k == "model") {
-        std::string l = lower_str(v);
-        cfg.model = (l == "dualpyr" || l == "v4" || l == "dualpyr_v4")
-                        ? ModelCfg::DualPyr
-                        : ModelCfg::XdnaVfi;
+        (void)v;
+        cfg.model = ModelCfg::XdnaVfi;
     } else if (k == "edge_bilateral" || k == "bilateral") {
         cfg.edge_bilateral = parse_bool(v, cfg.edge_bilateral);
     } else if (k == "upscale_enabled" || k == "upscale" || k == "sr_enabled") {
