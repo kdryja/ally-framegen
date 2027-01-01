@@ -29,14 +29,14 @@ FILES = [
     ("bin/ally-fg-npud", 0o755),
     ("bin/libally_fg_vk.so", 0o755),
     ("bin/VkLayer_ALLYFG_frame_generation.json", 0o644),
+    ("models/xdna_vfi_v1_int8.onnx", 0o644),
+    ("models/xdna_tsr_15x_640x360_int8.onnx", 0o644),
+    ("models/xdna_omni_v1_640x360_int8.onnx", 0o644),
 ]
 
 OPTIONAL_FILES = [
-    ("models/xdna_vfi_v1_int8.onnx", 0o644),
-    ("models/xdna_tsr_15x_640x360_int8.onnx", 0o644),
     ("models/xdna_tsr_15x_640x384_int8.onnx", 0o644),
     ("models/xdna_tsr_15x_int8.onnx", 0o644),
-    ("models/xdna_omni_v1_640x360_int8.onnx", 0o644),
 ]
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

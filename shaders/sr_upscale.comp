@@ -182,8 +182,16 @@ void main() {
             uint sr_h = max(uint(pc.uLrRes.y) >> 1u, 1u);
             vec3 delta = decode_npu_residual_3x3(px, sr_w, sr_h);
             if (is_srgb_linear) {
-                vec3 srgb_col = clamp(lin_to_srgb(out_col) + delta, vec3(0.0), vec3(1.0));
-                out_col = srgb_to_lin(srgb_col);
+                if (hdr_unclamped) {
+                    // Preserve scRGB HDR headroom > 1.0 while applying trained perceptual residual in [0, 1]
+                    vec3 sdr_base = clamp(out_col, vec3(0.0), vec3(1.0));
+                    vec3 hdr_excess = max(out_col - sdr_base, vec3(0.0));
+                    vec3 srgb_col = clamp(lin_to_srgb(sdr_base) + delta, vec3(0.0), vec3(1.0));
+                    out_col = srgb_to_lin(srgb_col) + hdr_excess;
+                } else {
+                    vec3 srgb_col = clamp(lin_to_srgb(out_col) + delta, vec3(0.0), vec3(1.0));
+                    out_col = srgb_to_lin(srgb_col);
+                }
             } else {
                 out_col = hdr_unclamped ? max(out_col + delta, vec3(0.0)) : clamp(out_col + delta, vec3(0.0), vec3(1.0));
             }

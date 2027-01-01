@@ -10,14 +10,17 @@ Zero launch options required:
 - Manages host AMD XDNA 2 NPU daemon (ally-fg-npud) with 30s idle unload to D3hot
 """
 import asyncio
+import filecmp
 import glob
 import grp
 import json
+import math
 import os
 import pwd
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -48,10 +51,6 @@ LAYER_JSON_DST = os.path.join(LAYER_JSON_DIR, "VkLayer_ALLYFG_frame_generation.j
 CONFIG_DIR = os.path.join(USER_HOME, ".config", "ally-fg")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.ini")
 
-UID = os.getuid()
-RUN_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}"
-if not os.path.isdir(RUN_DIR):
-    RUN_DIR = "/tmp"
 # Socket + stats live in ~/.local/share/ally-fg so Steam pressure-vessel containers can connect
 SOCK_PATH = os.path.join(SHARE_DIR, "ally-fg.sock")
 STATS_PATH = os.path.join(SHARE_DIR, "stats.json")
@@ -67,7 +66,6 @@ RAI_DEB_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/ryzen-ai-runt
 XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
 SR_MODEL_FILES = ("xdna_tsr_15x_640x360_int8.onnx", "xdna_tsr_15x_640x384_int8.onnx", "xdna_tsr_15x_int8.onnx")
 OMNI_MODEL_FILE = "xdna_omni_v1_640x360_int8.onnx"
-XCLBIN_REL = os.path.join("runtime", "xclbin", "AMD_AIE2P_4x8_CMC_Overlay.xclbin")
 REQUIRED_LIBS = (
     "libonnxruntime.so.1.30.0",
     "libonnxruntime_providers_shared.so",
@@ -76,6 +74,12 @@ REQUIRED_LIBS = (
     "libxrt_core.so.2.26.89",
     "libxrt_coreutil.so.2.26.89",
     "libxrt_driver_xdna.so.2.26.260102.59.release",
+)
+REQUIRED_SYMLINKS = (
+    "libonnxruntime.so.1",
+    "libxrt_core.so.2",
+    "libxrt_coreutil.so.2",
+    "libxrt_driver_xdna.so.2",
 )
 
 DEFAULT_GLOBAL = {
@@ -99,13 +103,34 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _target_uid():
+    uid = os.getuid()
+    if uid == 0:
+        try:
+            return os.stat(USER_HOME).st_uid
+        except OSError:
+            pass
+    return uid
+
+
+def _runtime_dir():
+    env_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    cand = f"/run/user/{_target_uid()}"
+    if os.path.isdir(cand):
+        return cand
+    return "/tmp"
+
+
 def _clean_env():
     env = dict(os.environ)
     for k in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
         env.pop(k, None)
+    run_dir = _runtime_dir()
     env["HOME"] = USER_HOME
-    env["XDG_RUNTIME_DIR"] = RUN_DIR
-    bus = os.path.join(RUN_DIR, "bus")
+    env["XDG_RUNTIME_DIR"] = run_dir
+    bus = os.path.join(run_dir, "bus")
     if os.path.exists(bus):
         env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     return env
@@ -138,7 +163,11 @@ def _parse_val(k, v):
     if kl in ("enabled", "default_enabled"):
         return "enabled", vl in ("1", "true", "yes", "on")
     if kl in ("multiplier", "mult"):
-        return "multiplier", max(2, min(4, int(v)))
+        try:
+            mv = int(v)
+        except (TypeError, ValueError):
+            return None, None
+        return "multiplier", max(2, min(4, mv))
     if kl in ("async_npu", "async"):
         return "async_npu", vl in ("1", "true", "yes", "on")
     if kl == "hud_lock":
@@ -146,7 +175,7 @@ def _parse_val(k, v):
     if kl == "present_mode":
         return "present_mode", "game" if vl in ("game", "default", "passthrough") else "fifo"
     if kl == "model":
-        return "model", "dualpyr" if vl in ("dualpyr", "v4", "dualpyr_v4") else "xdna_vfi"
+        return "model", "xdna_vfi"
     if kl in ("edge_bilateral", "bilateral"):
         return "edge_bilateral", vl in ("1", "true", "yes", "on")
     if kl in ("upscale_enabled", "upscale", "sr_enabled"):
@@ -162,7 +191,9 @@ def _parse_val(k, v):
     if kl in ("upscale_sharpness", "sr_sharpness"):
         try:
             sv = float(v)
-        except ValueError:
+        except (TypeError, ValueError):
+            sv = 0.35
+        if not math.isfinite(sv):
             sv = 0.35
         if sv > 1.0:
             sv *= 0.01
@@ -251,7 +282,10 @@ def _apply_patch(target, patch):
     if "enabled" in patch:
         target["enabled"] = bool(patch["enabled"])
     if "multiplier" in patch:
-        target["multiplier"] = max(2, min(4, int(patch["multiplier"])))
+        try:
+            target["multiplier"] = max(2, min(4, int(patch["multiplier"])))
+        except (TypeError, ValueError):
+            pass
     if "async_npu" in patch:
         target["async_npu"] = bool(patch["async_npu"])
     if "hud_lock" in patch:
@@ -259,7 +293,7 @@ def _apply_patch(target, patch):
     if "present_mode" in patch:
         target["present_mode"] = "game" if patch["present_mode"] == "game" else "fifo"
     if "model" in patch:
-        target["model"] = "dualpyr" if patch["model"] == "dualpyr" else "xdna_vfi"
+        target["model"] = "xdna_vfi"
     if "edge_bilateral" in patch:
         target["edge_bilateral"] = bool(patch["edge_bilateral"])
     if "upscale_enabled" in patch:
@@ -273,6 +307,8 @@ def _apply_patch(target, patch):
         try:
             sv = float(patch["upscale_sharpness"])
         except (TypeError, ValueError):
+            sv = 0.35
+        if not math.isfinite(sv):
             sv = 0.35
         if sv > 1.0:
             sv *= 0.01
@@ -288,8 +324,7 @@ def _copy_if_newer(src, dst, mode):
     need = True
     if os.path.isfile(dst):
         try:
-            s1, s2 = os.stat(src), os.stat(dst)
-            if s1.st_size == s2.st_size and int(s1.st_mtime) <= int(s2.st_mtime):
+            if filecmp.cmp(src, dst, shallow=False):
                 need = False
         except OSError:
             pass
@@ -346,36 +381,93 @@ def _extract_deb_data_tar(deb_path, dst_dir):
     raise RuntimeError(f"No data.tar.* member found in {os.path.basename(deb_path)}")
 
 
+def _parse_posix_acl_rw(xattr_bytes, uid, user_gids, st_gid):
+    """Evaluate Linux system.posix_acl_access xattr for read+write (0x06) access."""
+    if not xattr_bytes or len(xattr_bytes) < 4:
+        return None
+    ver = struct.unpack_from("<I", xattr_bytes, 0)[0]
+    if ver != 2:
+        return None
+    entries = []
+    off = 4
+    while off + 8 <= len(xattr_bytes):
+        tag, perm, eid = struct.unpack_from("<HHI", xattr_bytes, off)
+        entries.append((tag, perm, eid))
+        off += 8
+    if not entries:
+        return None
+    mask = 0o7
+    for tag, perm, _ in entries:
+        if tag == 0x10:  # ACL_MASK
+            mask = perm
+            break
+    # Named user entry (systemd-logind uaccess sets ACL_USER for active session user)
+    for tag, perm, eid in entries:
+        if tag == 0x02 and eid == uid:  # ACL_USER
+            return ((perm & mask) & 0x06) == 0x06
+    # Owning group + named groups
+    matched_group = False
+    for tag, perm, eid in entries:
+        if tag == 0x04 and st_gid in user_gids:  # ACL_GROUP_OBJ
+            matched_group = True
+            if ((perm & mask) & 0x06) == 0x06:
+                return True
+        elif tag == 0x08 and eid in user_gids:  # ACL_GROUP
+            matched_group = True
+            if ((perm & mask) & 0x06) == 0x06:
+                return True
+    if matched_group:
+        return False
+    for tag, perm, _ in entries:
+        if tag == 0x20:  # ACL_OTHER
+            return (perm & 0x06) == 0x06
+    return False
+
+
 def _user_can_rw_device(dev_path, uid=None):
-    """Check whether the non-root user running the NPU daemon can open dev_path read/write."""
+    """Check whether the non-root user running the NPU daemon can open dev_path read/write.
+
+    Supports standard UNIX permissions, supplementary groups, and Linux POSIX ACLs
+    (systemd-logind uaccess on Bazzite / Fedora / CachyOS / SteamOS).
+    """
+    if uid is None and os.getuid() != 0:
+        return os.access(dev_path, os.R_OK | os.W_OK)
     try:
         st = os.stat(dev_path)
     except OSError:
         return False
-    mode = stat.S_IMODE(st.st_mode)
-    if (mode & 0o006) == 0o006:
-        return True
     if uid is None:
-        uid = os.getuid()
-        if uid == 0:
-            try:
-                uid = os.stat(USER_HOME).st_uid
-            except OSError:
-                return True
+        uid = _target_uid()
     if uid == 0:
         return True
-    if st.st_uid == uid and (mode & 0o600) == 0o600:
-        return True
-    if (mode & 0o060) == 0o060:
-        try:
-            pw = pwd.getpwuid(uid)
-            if pw.pw_gid == st.st_gid:
-                return True
-            gr = grp.getgrgid(st.st_gid)
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        return (mode & 0o600) == 0o600
+
+    user_gids = set()
+    try:
+        pw = pwd.getpwuid(uid)
+        user_gids.add(pw.pw_gid)
+        for gr in grp.getgrall():
             if pw.pw_name in gr.gr_mem:
-                return True
-        except KeyError:
+                user_gids.add(gr.gr_gid)
+    except KeyError:
+        pass
+
+    # Check POSIX ACL xattr first if present (e.g. systemd uaccess on /dev/accel/accel0)
+    if hasattr(os, "getxattr"):
+        try:
+            acl_bytes = os.getxattr(dev_path, "system.posix_acl_access")
+            acl_res = _parse_posix_acl_rw(acl_bytes, uid, user_gids, st.st_gid)
+            if acl_res is not None:
+                return acl_res
+        except OSError:
             pass
+
+    if (mode & 0o006) == 0o006:
+        return True
+    if (mode & 0o060) == 0o060 and st.st_gid in user_gids:
+        return True
     return False
 
 
@@ -455,13 +547,24 @@ def _has_amdxdna_module(modules_dir=None, sys_module_dir="/sys/module/amdxdna"):
 
 
 def _has_amdnpu_firmware(fw_dir="/usr/lib/firmware/amdnpu"):
-    """Return True if XDNA 2 NPU firmware (17f0_11 / 17f0_10) is installed."""
+    """Return True if any XDNA 2 NPU firmware (17f0_10 / 17f0_11 / 17f0_12 / 17f0_20) is installed."""
     if not os.path.isdir(fw_dir):
         return False
-    for sub in ("17f0_11", "17f0_10"):
-        if glob.glob(os.path.join(fw_dir, sub, "npu*.sbin*")):
-            return True
-    return False
+    return bool(glob.glob(os.path.join(fw_dir, "17f0_*", "npu*.sbin*")))
+
+
+def _accel_node_pci_ids(dev_path, sys_accel_dir="/sys/class/accel"):
+    """Return (vendor, device) lowercase hex strings for /dev/accel/accelN, or (None, None) if unavailable."""
+    name = os.path.basename(dev_path)
+    dev_sys = os.path.join(sys_accel_dir, name, "device")
+    try:
+        with open(os.path.join(dev_sys, "vendor"), "r", encoding="utf-8") as vf:
+            vendor = vf.read().strip().lower()
+        with open(os.path.join(dev_sys, "device"), "r", encoding="utf-8") as df:
+            device = df.read().strip().lower()
+        return vendor, device
+    except OSError:
+        return None, None
 
 
 def _detect_npu(
@@ -473,20 +576,9 @@ def _detect_npu(
     modules_dir=None,
     sys_module_dir="/sys/module/amdxdna",
     fw_dir="/usr/lib/firmware/amdnpu",
+    sys_accel_dir="/sys/class/accel",
 ):
     """Detect AMD XDNA 2 NPU device node + actionable diagnostics across CachyOS, Bazzite, and SteamOS."""
-    devs = sorted(glob.glob(os.path.join(accel_dir, "accel*")))
-    if devs:
-        dev = devs[0]
-        if _user_can_rw_device(dev, uid=uid):
-            return {"has_dev": True, "dev": dev, "status": "ok", "hint": ""}
-        return {
-            "has_dev": True,
-            "dev": dev,
-            "status": "permission",
-            "hint": f"{dev} is not writable — add your user to the 'render' group (sudo usermod -aG render $USER) and reboot",
-        }
-
     found_xdna2 = False
     found_xdna1 = False
     if os.path.isdir(pci_dir):
@@ -508,6 +600,34 @@ def _detect_npu(
                         found_xdna1 = True
         except OSError:
             pass
+
+    # Match /dev/accel/accel* strictly against AMD XDNA 2 (1022:17f0) so Intel VPU or XDNA 1
+    # never masquerades as a working XDNA 2 device.
+    devs = sorted(glob.glob(os.path.join(accel_dir, "accel*")))
+    xdna2_dev = None
+    for dev in devs:
+        v, d = _accel_node_pci_ids(dev, sys_accel_dir=sys_accel_dir)
+        if v is not None:
+            if v == "0x1022" and d == "0x17f0":
+                xdna2_dev = dev
+                found_xdna2 = True
+                break
+            if v == "0x1022" and d == "0x1502":
+                found_xdna1 = True
+        elif found_xdna2:
+            # Synthetic test / minimal sysfs fallback: accept only when PCI confirmed XDNA 2
+            xdna2_dev = dev
+            break
+
+    if xdna2_dev:
+        if _user_can_rw_device(xdna2_dev, uid=uid):
+            return {"has_dev": True, "dev": xdna2_dev, "status": "ok", "hint": ""}
+        return {
+            "has_dev": True,
+            "dev": xdna2_dev,
+            "status": "permission",
+            "hint": f"{xdna2_dev} is not writable — add your user to the 'render' group (sudo usermod -aG render $USER) and reboot",
+        }
 
     if found_xdna2:
         bl = _find_amdxdna_blacklist(modprobe_dirs)
@@ -566,6 +686,7 @@ class Plugin:
         self._proc = None
         self._install_task = None
         self._install_state = {"installing": False, "step": "", "error": ""}
+        self._benching = False
         self._bench_result = None
         self._lock = asyncio.Lock()
 
@@ -602,7 +723,10 @@ class Plugin:
             os.symlink(sys_nc, lp)
 
     def _has_runtime(self):
-        return all(os.path.isfile(os.path.join(RUNTIME_LIB_DIR, f)) for f in REQUIRED_LIBS)
+        return (
+            all(os.path.isfile(os.path.join(RUNTIME_LIB_DIR, f)) for f in REQUIRED_LIBS)
+            and all(os.path.exists(os.path.join(RUNTIME_LIB_DIR, f)) for f in REQUIRED_SYMLINKS)
+        )
 
     def _has_xdna_model(self):
         return os.path.isfile(os.path.join(MODELS_DIR, XDNA_MODEL_FILE))
@@ -646,8 +770,7 @@ class Plugin:
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(unit)
             os.replace(tmp, SERVICE_PATH)
-            subprocess.run(["systemctl", "--user", "daemon-reload"], env=_clean_env(),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            self._systemctl_user("daemon-reload")
 
     def _systemctl_user(self, *args):
         try:
@@ -700,30 +823,32 @@ class Plugin:
         self._ensure_systemd_unit()
         r = self._systemctl_user("start", SERVICE_NAME)
         if r is not None and r.returncode == 0:
-            for _ in range(15):
+            for _ in range(25):
                 ok, pid = self._daemon_running(query_systemd=True)
                 if ok:
                     decky.logger.info(f"Started {SERVICE_NAME} via systemd --user (pid={pid})")
                     return True, pid
                 time.sleep(0.1)
+            # Do not spawn a duplicate unmanaged daemon when systemd accepted start
+            decky.logger.warning(f"systemd --user accepted start for {SERVICE_NAME}, still starting")
+            return False, 0
         # Fallback if systemd --user bus is unavailable
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
         idle_s = int(settings.get("idle_unload_sec", 30))
-        log_f = open(DAEMON_LOG, "ab")
-        self._proc = subprocess.Popen(
-            [
-                DAEMON_BIN,
-                "--base", SHARE_DIR,
-                "--socket", SOCK_PATH,
-                "--stats", STATS_PATH,
-                "--idle-unload", str(idle_s),
-            ],
-            env=_clean_env(),
-            stdout=log_f,
-            stderr=log_f,
-            start_new_session=True,
-        )
-        log_f.close()
+        with open(DAEMON_LOG, "ab") as log_f:
+            self._proc = subprocess.Popen(
+                [
+                    DAEMON_BIN,
+                    "--base", SHARE_DIR,
+                    "--socket", SOCK_PATH,
+                    "--stats", STATS_PATH,
+                    "--idle-unload", str(idle_s),
+                ],
+                env=_clean_env(),
+                stdout=log_f,
+                stderr=log_f,
+                start_new_session=True,
+            )
         decky.logger.info(f"Started ally-fg-npud directly (pid={self._proc.pid})")
         return True, self._proc.pid
 
@@ -785,7 +910,17 @@ class Plugin:
         has_sr = self._has_sr_model()
         has_omni = self._has_omni_model()
         has_models = self._has_npu_models()
-        stats = self._read_stats() if running else {}
+        raw_stats = self._read_stats()
+        if running:
+            stats = raw_stats
+        elif (
+            raw_stats.get("state") == "error"
+            and raw_stats.get("error")
+            and (time.time() - int(raw_stats.get("ts", 0))) < 60.0
+        ):
+            stats = {"state": "error", "error": str(raw_stats["error"])}
+        else:
+            stats = {}
         layer_stats = self._read_layer_stats()
         return {
             "game_id": gid,
@@ -822,25 +957,31 @@ class Plugin:
     async def _main(self):
         decky.logger.info("XDNA Omni plugin starting")
         try:
-            self._sync_bundled_assets()
+            await asyncio.to_thread(self._sync_bundled_assets)
         except Exception as e:
             decky.logger.error(f"Asset sync failed: {e}")
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
         if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
-            self._start_daemon_sync()
+            await asyncio.to_thread(self._start_daemon_sync)
 
     async def _unload(self):
         decky.logger.info("XDNA Omni plugin unloading")
         if self._install_task and not self._install_task.done():
             self._install_task.cancel()
-        self._stop_daemon_sync()
+            try:
+                await asyncio.wait_for(self._install_task, timeout=5)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        await asyncio.to_thread(self._stop_daemon_sync)
 
     async def get_state(self, game_id=None):
-        return self._build_state(game_id)
+        async with self._lock:
+            return await asyncio.to_thread(self._build_state, game_id)
 
-    async def set_config(self, patch, game_id=None):
+    async def set_config(self, patch, game_id=None, view_game_id=None):
         async with self._lock:
             gid = _clean_game_id(game_id)
+            view_gid = _clean_game_id(view_game_id) if view_game_id is not None else gid
             gcfg, apps = _read_all_configs()
             if gid:
                 acfg = apps.setdefault(gid, {})
@@ -848,7 +989,7 @@ class Plugin:
             else:
                 _apply_patch(gcfg, patch)
             _write_all_configs(gcfg, apps)
-            return self._build_state(gid)
+            return await asyncio.to_thread(self._build_state, view_gid)
 
     async def clear_game_override(self, game_id):
         async with self._lock:
@@ -857,33 +998,38 @@ class Plugin:
             if gid and gid in apps:
                 del apps[gid]
                 _write_all_configs(gcfg, apps)
-            return self._build_state(gid)
+            return await asyncio.to_thread(self._build_state, gid)
 
     async def daemon_control(self, action, game_id=None):
         async with self._lock:
+            if self._install_state["installing"] or self._benching:
+                return await asyncio.to_thread(self._build_state, game_id)
             settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
             if action == "start":
-                self._sync_bundled_assets()
-                self._start_daemon_sync()
+                await asyncio.to_thread(self._sync_bundled_assets)
+                await asyncio.to_thread(self._start_daemon_sync)
             elif action == "stop":
-                self._stop_daemon_sync()
+                await asyncio.to_thread(self._stop_daemon_sync)
             elif action == "restart":
-                self._stop_daemon_sync()
-                self._sync_bundled_assets()
-                self._start_daemon_sync()
+                await asyncio.to_thread(self._stop_daemon_sync)
+                await asyncio.to_thread(self._sync_bundled_assets)
+                await asyncio.to_thread(self._start_daemon_sync)
             elif action == "autostart_on":
                 settings["autostart"] = True
                 _save_json(SETTINGS_PATH, settings)
             elif action == "autostart_off":
                 settings["autostart"] = False
                 _save_json(SETTINGS_PATH, settings)
-            return self._build_state(game_id)
+            return await asyncio.to_thread(self._build_state, game_id)
 
     async def run_bench(self, game_id=None):
         async with self._lock:
+            if self._install_state["installing"] or self._benching:
+                return await asyncio.to_thread(self._build_state, game_id)
             if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
                 self._bench_result = "Runtime/models missing"
-                return self._build_state(game_id)
+                return await asyncio.to_thread(self._build_state, game_id)
+            self._benching = True
             gid = _clean_game_id(game_id)
             gcfg, apps = _read_all_configs()
             eff = dict(gcfg)
@@ -891,63 +1037,134 @@ class Plugin:
                 eff.update(apps[gid])
             if eff.get("upscale_enabled") and eff.get("enabled") and self._has_omni_model():
                 model_arg = "omni"
+            elif eff.get("upscale_enabled") and not eff.get("enabled") and self._has_sr_model():
+                model_arg = "sr"
             elif self._has_xdna_model():
                 model_arg = "xdna"
-            else:
+            elif self._has_omni_model():
                 model_arg = "omni"
-            was_running, _ = self._daemon_running()
+            else:
+                model_arg = "sr"
+            was_running, _ = await asyncio.to_thread(self._daemon_running, True)
             if was_running:
-                self._stop_daemon_sync()
+                await asyncio.to_thread(self._stop_daemon_sync)
+
+        proc = None
+        try:
+            env = _clean_env()
+            cmd = [DAEMON_BIN, "--base", SHARE_DIR, "--bench", "--model", model_arg]
+            if os.path.exists(os.path.join(_runtime_dir(), "bus")) and shutil.which("systemd-run"):
+                cmd = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet", "--"] + cmd
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    DAEMON_BIN, "--base", SHARE_DIR, "--bench", "--model", model_arg,
-                    env=_clean_env(),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                self._bench_result = "Bench timed out"
+            else:
                 txt = out.decode("utf-8", "replace").strip()
                 if proc.returncode == 0 and txt:
                     self._bench_result = txt.splitlines()[-1]
                 else:
                     self._bench_result = (err.decode("utf-8", "replace").strip() or "Bench failed")[-160:]
-            except Exception as e:
-                self._bench_result = f"Bench error: {e}"
-            finally:
-                if was_running:
-                    self._start_daemon_sync()
-            return self._build_state(game_id)
+        except BaseException as e:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            self._bench_result = f"Bench error: {e}"
+        finally:
+            if was_running:
+                await asyncio.to_thread(self._start_daemon_sync)
+            async with self._lock:
+                self._benching = False
+        async with self._lock:
+            return await asyncio.to_thread(self._build_state, game_id)
 
     async def install_runtime(self, game_id=None):
-        if self._install_state["installing"]:
-            return self._build_state(game_id)
-        self._install_state = {"installing": True, "step": "Starting...", "error": ""}
-        self._install_task = asyncio.create_task(self._do_install_runtime())
-        return self._build_state(game_id)
+        async with self._lock:
+            if self._install_state["installing"] or self._benching:
+                return await asyncio.to_thread(self._build_state, game_id)
+            self._install_state = {"installing": True, "step": "Starting...", "error": ""}
+            self._install_task = asyncio.create_task(self._do_install_runtime())
+            return await asyncio.to_thread(self._build_state, game_id)
 
     async def _do_install_runtime(self):
-        tmp_dir = tempfile.mkdtemp(prefix="ally-fg-inst-", dir=os.path.join(USER_HOME, ".cache"))
+        tmp_dir = None
         env = _clean_env()
 
         async def run_cmd(*args):
             p = await asyncio.create_subprocess_exec(
                 *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
-            out, err = await p.communicate()
+            try:
+                out, err = await p.communicate()
+            except BaseException:
+                if p.returncode is None:
+                    try:
+                        p.kill()
+                        await p.wait()
+                    except Exception:
+                        pass
+                raise
             if p.returncode != 0:
                 raise RuntimeError(f"{args[0]} failed: {err.decode('utf-8', 'replace')[-200:]}")
             return out
 
+        def _atomic_copy_and_link(file_pairs, xclbin_src, xclbin_dst, symlinks):
+            if xclbin_src:
+                os.makedirs(os.path.dirname(xclbin_dst), exist_ok=True)
+                xt = xclbin_dst + ".tmp"
+                shutil.copy2(xclbin_src, xt)
+                os.replace(xt, xclbin_dst)
+            for src_f, dst_f in file_pairs:
+                tmp_f = dst_f + ".tmp"
+                shutil.copy2(src_f, tmp_f)
+                os.replace(tmp_f, dst_f)
+            for link_name, target in symlinks:
+                lp = os.path.join(RUNTIME_LIB_DIR, link_name)
+                tmp_lp = lp + ".tmp"
+                if os.path.lexists(tmp_lp):
+                    os.unlink(tmp_lp)
+                os.symlink(target, tmp_lp)
+                os.replace(tmp_lp, lp)
+
         try:
-            self._stop_daemon_sync()
+            cache_dir = os.path.join(USER_HOME, ".cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            free_bytes = shutil.disk_usage(cache_dir).free
+            if free_bytes < 3_800_000_000:
+                raise RuntimeError(f"Need ~4 GB free in {cache_dir} (only {free_bytes // (1024 * 1024)} MB free)")
+            tmp_dir = tempfile.mkdtemp(prefix="ally-fg-inst-", dir=cache_dir)
+
+            await asyncio.to_thread(self._stop_daemon_sync)
             os.makedirs(RUNTIME_LIB_DIR, exist_ok=True)
             os.makedirs(MODELS_DIR, exist_ok=True)
 
+            curl_opts = ("curl", "-fSL", "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "10240")
+
             self._install_state["step"] = "Downloading AMD XRT (90 MB)..."
             xrt_zip = os.path.join(tmp_dir, "xrt.zip")
-            await run_cmd("curl", "-fSL", XRT_URL, "-o", xrt_zip)
+            await run_cmd(*curl_opts, XRT_URL, "-o", xrt_zip)
             xrt_unzip = os.path.join(tmp_dir, "xrt_unzip")
             await run_cmd("unzip", "-oq", xrt_zip, "-d", xrt_unzip)
+            try:
+                os.unlink(xrt_zip)
+            except OSError:
+                pass
             xrt_ext = os.path.join(tmp_dir, "xrt_ext")
             os.makedirs(xrt_ext, exist_ok=True)
             for fn in os.listdir(xrt_unzip):
@@ -956,36 +1173,43 @@ class Plugin:
                     os.makedirs(dsub, exist_ok=True)
                     data_tar = await asyncio.to_thread(_extract_deb_data_tar, os.path.join(xrt_unzip, fn), dsub)
                     await run_cmd("tar", "-xf", data_tar, "-C", xrt_ext)
+                    await asyncio.to_thread(shutil.rmtree, dsub, True)
+            await asyncio.to_thread(shutil.rmtree, xrt_unzip, True)
 
             self._install_state["step"] = "Downloading Ryzen AI 1.9 runtime (2.3 GB)..."
             rai_deb = os.path.join(tmp_dir, "rai.deb")
-            await run_cmd("curl", "-fSL", RAI_DEB_URL, "-o", rai_deb)
+            await run_cmd(*curl_opts, RAI_DEB_URL, "-o", rai_deb)
             self._install_state["step"] = "Extracting minimal NPU libraries..."
             rai_sub = os.path.join(tmp_dir, "rai_deb")
             os.makedirs(rai_sub, exist_ok=True)
             rai_data_tar = await asyncio.to_thread(_extract_deb_data_tar, rai_deb, rai_sub)
+            try:
+                os.unlink(rai_deb)
+            except OSError:
+                pass
             await run_cmd(
                 "bash", "-c",
-                f'cd "{rai_sub}" && tar -xf "{rai_data_tar}" '
+                'cd "$1" && tar -xf "$2" '
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0 "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so && "
-                f'(tar --wildcards -xf "{rai_data_tar}" "*AMD_AIE2P_4x8_CMC_Overlay.xclbin" || true)'
+                '(tar --wildcards -xf "$2" "*AMD_AIE2P_4x8_CMC_Overlay.xclbin" || true)',
+                "--", rai_sub, rai_data_tar,
             )
+            try:
+                os.unlink(rai_data_tar)
+            except OSError:
+                pass
 
-            # Copy AIE2P xclbin overlay if extracted (needed for XDNA-VFI v1 ONNX compilation)
-            xclbin_dst_dir = os.path.join(SHARE_DIR, "runtime", "xclbin")
-            os.makedirs(xclbin_dst_dir, exist_ok=True)
+            xclbin_src = None
+            xclbin_dst = os.path.join(SHARE_DIR, "runtime", "xclbin", "AMD_AIE2P_4x8_CMC_Overlay.xclbin")
             for root_d, _, fnames in os.walk(rai_sub):
                 if "AMD_AIE2P_4x8_CMC_Overlay.xclbin" in fnames:
-                    shutil.copy2(
-                        os.path.join(root_d, "AMD_AIE2P_4x8_CMC_Overlay.xclbin"),
-                        os.path.join(xclbin_dst_dir, "AMD_AIE2P_4x8_CMC_Overlay.xclbin"),
-                    )
+                    xclbin_src = os.path.join(root_d, "AMD_AIE2P_4x8_CMC_Overlay.xclbin")
                     break
 
-            for f in (
+            src_files = (
                 os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0"),
                 os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so"),
                 os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so"),
@@ -993,9 +1217,8 @@ class Plugin:
                 os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_core.so.2.26.89"),
                 os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_coreutil.so.2.26.89"),
                 os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_driver_xdna.so.2.26.260102.59.release"),
-            ):
-                shutil.copy2(f, os.path.join(RUNTIME_LIB_DIR, os.path.basename(f)))
-
+            )
+            file_pairs = [(f, os.path.join(RUNTIME_LIB_DIR, os.path.basename(f))) for f in src_files]
             sys_ncurses = _find_system_lib(("libncursesw.so.6", "libncurses.so.6"))
             symlinks = [
                 ("libonnxruntime.so.1", "libonnxruntime.so.1.30.0"),
@@ -1006,17 +1229,19 @@ class Plugin:
             ]
             if sys_ncurses:
                 symlinks.append(("libncurses.so.6", sys_ncurses))
-            for link, target in symlinks:
-                lp = os.path.join(RUNTIME_LIB_DIR, link)
-                if os.path.lexists(lp):
-                    os.unlink(lp)
-                os.symlink(target, lp)
 
-            self._sync_bundled_assets()
+            await asyncio.to_thread(_atomic_copy_and_link, file_pairs, xclbin_src, xclbin_dst, symlinks)
+            await asyncio.to_thread(self._sync_bundled_assets)
+            if not self._has_runtime():
+                raise RuntimeError("Installed runtime is missing required shared libraries or SONAME symlinks")
             self._install_state = {"installing": False, "step": "Done", "error": ""}
-            self._start_daemon_sync()
+            await asyncio.to_thread(self._start_daemon_sync)
+        except asyncio.CancelledError:
+            self._install_state = {"installing": False, "step": "", "error": ""}
+            raise
         except Exception as e:
             decky.logger.error(f"Runtime install failed: {e}")
             self._install_state = {"installing": False, "step": "", "error": str(e)}
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_dir:
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)

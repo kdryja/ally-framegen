@@ -27,6 +27,7 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -224,26 +225,33 @@ public:
     }
 
     bool is_loaded() const { return xv_loaded_ || sr_loaded_ || omni_loaded_; }
+    bool concurrent_sr_vfi_unsupported() const { return concurrent_sr_vfi_unsupported_; }
     uint32_t active_model_id() const { return active_model_; }
 
     void ensure_env() {
         if (env_) return;
-        env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "ally_fg_npud");
-        env_->RegisterExecutionProviderLibrary("VitisAIExecutionProvider", ep_lib_path_);
-        auto devs = env_->GetEpDevices();
+        auto local_env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "ally_fg_npud");
+        local_env->RegisterExecutionProviderLibrary("VitisAIExecutionProvider", ep_lib_path_);
+        auto devs = local_env->GetEpDevices();
+        std::vector<Ort::ConstEpDevice> local_devs;
         for (const auto& d : devs) {
             if (std::string(d.EpName()) == "VitisAIExecutionProvider") {
-                npu_devs_.push_back(d);
+                local_devs.push_back(d);
                 break;
             }
         }
-        if (npu_devs_.empty()) {
+        if (local_devs.empty()) {
             throw std::runtime_error("VitisAIExecutionProvider device not found");
         }
+        env_ = std::move(local_env);
+        npu_devs_ = std::move(local_devs);
     }
 
     void ensure_xdna_loaded() {
         if (xv_loaded_) return;
+        if (!file_exists(xdna_model_path())) {
+            throw std::runtime_error("XDNA-VFI v1 ONNX model not installed");
+        }
         auto t0 = Clock::now();
         ensure_env();
 
@@ -289,16 +297,18 @@ public:
             sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
         } catch (const std::exception&) {
             if (sr_loaded_ || omni_loaded_) {
+                const bool had_sr = sr_loaded_;
                 unload_sr();
                 unload_omni();
                 sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
+                if (had_sr) concurrent_sr_vfi_unsupported_ = true;
             } else {
                 throw;
             }
         }
         xv_loaded_ = true;
         active_model_ = allyfg::MODEL_XDNA_VFI;
-        reset_ring();
+        reset_vfi_ring();
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-VFI v1 (512x288->256x144 XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
         std::fflush(stderr);
@@ -355,9 +365,11 @@ public:
         } catch (const std::exception&) {
             // If XRT columns were busy with XDNA-VFI or XDNA-Omni, unload and retry cleanly
             if (xv_loaded_ || omni_loaded_) {
+                const bool had_xv = xv_loaded_;
                 unload_xdna();
                 unload_omni();
                 sess_sr_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
+                if (had_xv) concurrent_sr_vfi_unsupported_ = true;
             } else {
                 throw;
             }
@@ -367,6 +379,10 @@ public:
         auto shp = ti.GetTensorTypeAndShapeInfo().GetShape();
         sr_in_h_ = (shp.size() == 4 && shp[2] > 0) ? static_cast<uint32_t>(shp[2]) : allyfg::SR_GRID_H;
         sr_in_w_ = (shp.size() == 4 && shp[3] > 0) ? static_cast<uint32_t>(shp[3]) : allyfg::SR_GRID_W;
+        if (sr_in_w_ != allyfg::SR_GRID_W || sr_in_h_ < allyfg::SR_GRID_H || sr_in_h_ > 512u) {
+            sess_sr_.reset();
+            throw std::runtime_error("Unexpected XDNA-TSR input dimensions");
+        }
 
         const size_t grid_hw = static_cast<size_t>(sr_in_h_) * sr_in_w_;
         sr_curr_.assign(12 * grid_hw, 0);
@@ -469,6 +485,7 @@ public:
         if (!xv_loaded_) return;
         sess_xdna_.reset();
         xv_loaded_ = false;
+        reset_vfi_ring();
     }
 
     void unload() {
@@ -479,6 +496,13 @@ public:
         reset_ring();
         std::fprintf(stderr, "[ally-fg-npud] Unloaded NPU sessions (idle)\n");
         std::fflush(stderr);
+    }
+
+    void reset_vfi_ring() {
+        primed_ = 0;
+        static_streak_ = 0;
+        prev_gen_ = 0;
+        prev_frame_id_ = 0;
     }
 
     void reset_omni_ring() {
@@ -496,10 +520,7 @@ public:
     }
 
     void reset_ring() {
-        primed_ = 0;
-        static_streak_ = 0;
-        prev_gen_ = 0;
-        prev_frame_id_ = 0;
+        reset_vfi_ring();
         reset_sr_ring();
         reset_omni_ring();
     }
@@ -507,7 +528,7 @@ public:
     // ---------------------------------------------------------------------
     // XDNA-Omni v1: Single-Pass Fused 720p->1080p SR + 320x180 VFI Flow!
     // ---------------------------------------------------------------------
-    void process_omni_slot(allyfg::SrShmSlot& sr_slot, allyfg::ShmSlot& fg_slot, uint32_t client_pid = 0) {
+    void process_omni_slot(allyfg::SrShmSlot& sr_slot, allyfg::ShmSlot& fg_slot, uint64_t client_key = 0) {
         sr_slot.ready = 0;
         sr_slot.scene_cut = 0;
         sr_slot.status = 0;
@@ -529,11 +550,17 @@ public:
         fg_slot.npu_ms = 0.0f;
         fg_slot.cpu_glue_ms = 0.0f;
 
+        if (!has_omni_model() || sr_slot.in_w != allyfg::SR_IN_W || sr_slot.in_h != allyfg::SR_IN_H) {
+            sr_slot.status = 1;
+            fg_slot.status = 1;
+            return;
+        }
+
         ensure_omni_loaded();
         active_model_ = allyfg::MODEL_XDNA_OMNI;
 
         auto t_total = Clock::now();
-        const uint64_t scoped_gen = (static_cast<uint64_t>(client_pid) << 32) ^ sr_slot.gen ^ 0x4F4D4E49ULL;
+        const uint64_t scoped_gen = (client_key << 24) ^ sr_slot.gen ^ 0x4F4D4E49ULL;
         const bool bgra = (sr_slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
         const bool skip_static = (fg_slot.flags & allyfg::FLAG_SKIP_STATIC) != 0;
         constexpr uint32_t GW = allyfg::SR_GRID_W; // 640
@@ -658,6 +685,23 @@ public:
         auto outs = sess_omni_->Run(Ort::RunOptions{nullptr}, in_n, ins.data(), 3, out_n, 3);
         double npu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_npu).count();
 
+        if (outs.size() != 3) {
+            throw std::runtime_error("Unexpected XDNA-Omni output tensor count");
+        }
+        auto ti0 = outs[0].GetTensorTypeAndShapeInfo();
+        auto ti1 = outs[1].GetTensorTypeAndShapeInfo();
+        auto ti2 = outs[2].GetTensorTypeAndShapeInfo();
+        if (ti0.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti0.GetElementCount() != allyfg::SR_OUT_BYTES) {
+            throw std::runtime_error("Unexpected XDNA-Omni SR residual tensor type/size");
+        }
+        if (ti1.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti1.GetElementCount() != omni_next_state_.size()) {
+            throw std::runtime_error("Unexpected XDNA-Omni state tensor type/size");
+        }
+        constexpr size_t OHW = allyfg::OMNI_OUT_HW;
+        if (ti2.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti2.GetElementCount() != 16 * OHW) {
+            throw std::runtime_error("Unexpected XDNA-Omni flow tensor type/size");
+        }
+
         // 4. Copy SR residual + recurrent state
         std::memcpy(sr_slot.out_res_i8, outs[0].GetTensorData<int8_t>(), allyfg::SR_OUT_BYTES);
         std::memcpy(omni_next_state_.data(), outs[1].GetTensorData<int8_t>(), omni_next_state_.size());
@@ -667,10 +711,6 @@ public:
         const bool emit_flow = (!reset_state && !is_st);
         if (emit_flow) {
             const int8_t* raw = outs[2].GetTensorData<int8_t>();
-            constexpr size_t OHW = allyfg::OMNI_OUT_HW;
-            if (outs[2].GetTensorTypeAndShapeInfo().GetElementCount() != 16 * OHW) {
-                throw std::runtime_error("Unexpected XDNA-Omni flow output element count");
-            }
             uint16_t* pack_a   = fg_slot.out_pack_f16;
             uint16_t* pack_b   = pack_a   + OHW * 4;
             uint16_t* pack_c   = pack_b   + OHW * 4;
@@ -729,7 +769,7 @@ public:
         fg_slot.cpu_glue_ms = cpu_ms;
     }
 
-    void process_sr_slot(allyfg::SrShmSlot& slot, uint32_t client_pid = 0) {
+    void process_sr_slot(allyfg::SrShmSlot& slot, uint64_t client_key = 0) {
         slot.ready = 0;
         slot.scene_cut = 0;
         slot.status = 0;
@@ -746,7 +786,7 @@ public:
         ensure_sr_loaded();
 
         auto t_total = Clock::now();
-        const uint64_t scoped_gen = (static_cast<uint64_t>(client_pid) << 32) ^ slot.gen ^ 0x54535231ULL;
+        const uint64_t scoped_gen = (client_key << 24) ^ slot.gen ^ 0x54535231ULL;
         const bool bgra = (slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
         const uint32_t GW = sr_in_w_; // 640
         const uint32_t GH = sr_in_h_; // 360 or 384
@@ -850,6 +890,18 @@ public:
         auto outs = sess_sr_->Run(Ort::RunOptions{nullptr}, in_n, ins.data(), ins.size(), out_n, 2);
         double npu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_npu).count();
 
+        if (outs.size() != 2) {
+            throw std::runtime_error("Unexpected XDNA-TSR output tensor count");
+        }
+        auto ti0 = outs[0].GetTensorTypeAndShapeInfo();
+        auto ti1 = outs[1].GetTensorTypeAndShapeInfo();
+        if (ti0.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti0.GetElementCount() != static_cast<size_t>(allyfg::SR_RES_CH) * plane) {
+            throw std::runtime_error("Unexpected XDNA-TSR residual tensor type/size");
+        }
+        if (ti1.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti1.GetElementCount() != sr_next_state_.size()) {
+            throw std::runtime_error("Unexpected XDNA-TSR state tensor type/size");
+        }
+
         const int8_t* raw_res = outs[0].GetTensorData<int8_t>();
         const int8_t* raw_st  = outs[1].GetTensorData<int8_t>();
         const size_t dst_plane = static_cast<size_t>(allyfg::SR_GRID_H) * allyfg::SR_GRID_W;
@@ -873,8 +925,8 @@ public:
         slot.ready = 1u;
     }
 
-    void process_slot(allyfg::ShmSlot& slot, uint32_t client_pid = 0) {
-        process_slot_xdna(slot, client_pid);
+    void process_slot(allyfg::ShmSlot& slot, uint64_t client_key = 0) {
+        process_slot_xdna(slot, client_key);
     }
 
 private:
@@ -937,9 +989,9 @@ private:
             const uint32_t sw = std::max(1u, src_w);
             const uint32_t sh = std::max(1u, src_h);
             for (uint32_t y = 0; y < DH; ++y) {
-                uint32_t sy = (y * sh) / DH;
+                uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(y) * sh) / DH);
                 for (uint32_t x = 0; x < DW; ++x) {
-                    uint32_t sx = (x * sw) / DW;
+                    uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * sw) / DW);
                     size_t si = (static_cast<size_t>(sy) * sw + sx) * 4;
                     size_t di = static_cast<size_t>(y) * DW + x;
                     if (bgra) {
@@ -956,8 +1008,7 @@ private:
         }
     }
 
-    void process_slot_xdna(allyfg::ShmSlot& slot, uint32_t client_pid) {
-        ensure_xdna_loaded();
+    void process_slot_xdna(allyfg::ShmSlot& slot, uint64_t client_key) {
         slot.status = 0;
         slot.ready = 0;
         slot.scene_cut = 0;
@@ -967,8 +1018,21 @@ private:
         slot.out_w = allyfg::XV_OUT_W;
         slot.out_h = allyfg::XV_OUT_H;
         slot.out_planes = allyfg::XV_PLANES;
+        slot.npu_ms = 0.0f;
+        slot.cpu_glue_ms = 0.0f;
 
-        const uint64_t scoped_gen = (static_cast<uint64_t>(client_pid) << 32) ^ slot.gen ^ 0x58444E41ULL;
+        const uint32_t in_w = slot.in_w ? slot.in_w : allyfg::XV_ENC_W;
+        const uint32_t in_h = slot.in_h ? slot.in_h : allyfg::XV_ENC_H;
+        if (in_w == 0 || in_h == 0 ||
+            static_cast<uint64_t>(in_w) * static_cast<uint64_t>(in_h) * 4ULL > allyfg::MAX_IN_BYTES) {
+            slot.status = 1;
+            return;
+        }
+
+        ensure_xdna_loaded();
+        active_model_ = allyfg::MODEL_XDNA_VFI;
+
+        const uint64_t scoped_gen = (client_key << 24) ^ slot.gen ^ 0x58444E41ULL;
         if (scoped_gen != prev_gen_) {
             primed_ = 0;
             static_streak_ = 0;
@@ -980,8 +1044,6 @@ private:
 
         const bool is_bgra = (slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
         const bool skip_static = (slot.flags & allyfg::FLAG_SKIP_STATIC) != 0;
-        const uint32_t in_w = slot.in_w ? slot.in_w : allyfg::XV_ENC_W;
-        const uint32_t in_h = slot.in_h ? slot.in_h : allyfg::XV_ENC_H;
 
         auto t_total = Clock::now();
         pixels_to_planar_i8(slot.in_pixels, in_w, in_h, is_bgra, xv_1_);
@@ -1068,11 +1130,15 @@ private:
         auto outs = sess_xdna_->Run(Ort::RunOptions{nullptr}, in_n, ins.data(), 3, out_n, 1);
         double npu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_npu).count();
 
-        const int8_t* raw = outs[0].GetTensorData<int8_t>();
         constexpr size_t OHW = allyfg::XV_OUT_HW;
-        if (outs[0].GetTensorTypeAndShapeInfo().GetElementCount() != 16 * OHW) {
-            throw std::runtime_error("Unexpected XDNA-VFI output element count");
+        if (outs.size() != 1) {
+            throw std::runtime_error("Unexpected XDNA-VFI output tensor count");
         }
+        auto ti0 = outs[0].GetTensorTypeAndShapeInfo();
+        if (ti0.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti0.GetElementCount() != 16 * OHW) {
+            throw std::runtime_error("Unexpected XDNA-VFI output tensor type/size");
+        }
+        const int8_t* raw = outs[0].GetTensorData<int8_t>();
 
         // LUT-accelerated 4-plane RGBA16F packing (zero float math!)
         uint16_t* pack_a   = slot.out_pack_f16;
@@ -1149,6 +1215,7 @@ private:
     // XDNA-VFI v1 session, 3-frame INT8 ring & lookup tables
     std::unique_ptr<Ort::Session> sess_xdna_;
     bool xv_loaded_ = false;
+    bool concurrent_sr_vfi_unsupported_ = false;
     std::vector<int8_t> xv_m1_, xv_0_, xv_1_;
 
     // XDNA-TSR-1.5x (720p -> 1080p) causal temporal SR session & zero-copy ping-pong buffers
@@ -1203,45 +1270,89 @@ struct Telemetry {
     std::string last_error;
 };
 
+inline float safe_float(float v) {
+    return std::isfinite(v) ? v : 0.0f;
+}
+
 std::string json_escape(const std::string& s) {
     std::string o;
     o.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(static_cast<char>(c)); }
-        else if (c >= 0x20) o.push_back(static_cast<char>(c));
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '"' || c == '\\') {
+            o.push_back('\\');
+            o.push_back(static_cast<char>(c));
+            ++i;
+        } else if (c >= 0x20 && c < 0x7F) {
+            o.push_back(static_cast<char>(c));
+            ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n && (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 && c >= 0xC2) {
+            o.append(s, i, 2);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80) {
+            o.append(s, i, 3);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n && c <= 0xF4 &&
+                   (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 2]) & 0xC0) == 0x80 &&
+                   (static_cast<unsigned char>(s[i + 3]) & 0xC0) == 0x80) {
+            o.append(s, i, 4);
+            i += 4;
+        } else {
+            // Strip control bytes (0x00-0x1F, 0x7F) and invalid UTF-8 bytes
+            ++i;
+        }
     }
     return o;
 }
 
 void write_stats(const std::string& path, const Telemetry& t) {
-    std::string tmp = path + ".tmp";
-    std::ofstream f(tmp, std::ios::trunc);
-    if (!f.is_open()) return;
+    std::string tmp = path + ".tmp." + std::to_string(getpid());
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE* fp = fdopen(fd, "w");
+    if (!fp) {
+        close(fd);
+        unlink(tmp.c_str());
+        return;
+    }
     auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
                      std::chrono::system_clock::now().time_since_epoch())
                      .count();
-    f << "{"
-      << "\"ts\":" << now_s << ","
-      << "\"pid\":" << getpid() << ","
-      << "\"state\":\"" << json_escape(t.state) << "\","
-      << "\"model\":\"" << json_escape(t.model) << "\","
-      << "\"npu_loaded\":" << (t.npu_loaded ? "true" : "false") << ","
-      << "\"client_pid\":" << t.client_pid << ","
-      << "\"app\":\"" << json_escape(t.app_name) << "\","
-      << "\"fg_active\":" << (t.fg_active ? "true" : "false") << ","
-      << "\"sr_active\":" << (t.sr_active ? "true" : "false") << ","
-      << "\"has_sr_model\":" << (t.has_sr_model ? "true" : "false") << ","
-      << "\"mult\":" << t.mult << ","
-      << "\"real_fps\":" << t.real_fps << ","
-      << "\"out_fps\":" << t.out_fps << ","
-      << "\"npu_ms\":" << t.npu_ms << ","
-      << "\"cpu_glue_ms\":" << t.cpu_glue_ms << ","
-      << "\"sr_npu_ms\":" << t.sr_npu_ms << ","
-      << "\"sr_cpu_ms\":" << t.sr_cpu_ms << ","
-      << "\"error\":\"" << json_escape(t.last_error) << "\""
-      << "}\n";
-    f.close();
-    std::rename(tmp.c_str(), path.c_str());
+    std::fprintf(fp,
+        "{\"ts\":%lld,\"pid\":%d,\"state\":\"%s\",\"model\":\"%s\","
+        "\"npu_loaded\":%s,\"client_pid\":%u,\"app\":\"%s\","
+        "\"fg_active\":%s,\"sr_active\":%s,\"has_sr_model\":%s,"
+        "\"mult\":%u,\"real_fps\":%.3f,\"out_fps\":%.3f,"
+        "\"npu_ms\":%.3f,\"cpu_glue_ms\":%.3f,\"sr_npu_ms\":%.3f,\"sr_cpu_ms\":%.3f,"
+        "\"error\":\"%s\"}\n",
+        static_cast<long long>(now_s),
+        static_cast<int>(getpid()),
+        json_escape(t.state).c_str(),
+        json_escape(t.model).c_str(),
+        t.npu_loaded ? "true" : "false",
+        t.client_pid,
+        json_escape(t.app_name).c_str(),
+        t.fg_active ? "true" : "false",
+        t.sr_active ? "true" : "false",
+        t.has_sr_model ? "true" : "false",
+        t.mult,
+        static_cast<double>(safe_float(t.real_fps)),
+        static_cast<double>(safe_float(t.out_fps)),
+        static_cast<double>(safe_float(t.npu_ms)),
+        static_cast<double>(safe_float(t.cpu_glue_ms)),
+        static_cast<double>(safe_float(t.sr_npu_ms)),
+        static_cast<double>(safe_float(t.sr_cpu_ms)),
+        json_escape(t.last_error).c_str());
+    bool ok = (std::fflush(fp) == 0);
+    if (std::fclose(fp) != 0) ok = false;
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+    }
 }
 
 // =========================================================================
@@ -1254,7 +1365,10 @@ bool read_exact(int fd, void* dst, size_t n) {
         ssize_t r = recv(fd, p + got, n - got, 0);
         if (r == 0) return false;
         if (r < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (g_stop.load(std::memory_order_relaxed)) return false;
+                continue;
+            }
             return false;
         }
         got += static_cast<size_t>(r);
@@ -1268,7 +1382,10 @@ bool write_exact(int fd, const void* src, size_t n) {
     while (sent < n) {
         ssize_t r = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
         if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && errno == EINTR) {
+                if (g_stop.load(std::memory_order_relaxed)) return false;
+                continue;
+            }
             return false;
         }
         sent += static_cast<size_t>(r);
@@ -1281,27 +1398,48 @@ int recv_memfd(int sock_fd) {
     struct iovec iov{};
     iov.iov_base = &buf;
     iov.iov_len = 1;
-    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)] = {};
     struct msghdr msg{};
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf;
     msg.msg_controllen = sizeof(cbuf);
 
+    ssize_t r = -1;
     for (;;) {
-        ssize_t r = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0 || buf != 'H') return -1;
+        r = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
+        if (r < 0 && errno == EINTR) {
+            if (g_stop.load(std::memory_order_relaxed)) return -1;
+            continue;
+        }
         break;
     }
-    for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            int fd = -1;
-            std::memcpy(&fd, CMSG_DATA(c), sizeof(int));
-            return fd;
+
+    std::vector<int> fds;
+    if (r > 0) {
+        for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                size_t data_bytes = c->cmsg_len - CMSG_LEN(0);
+                size_t count = data_bytes / sizeof(int);
+                const unsigned char* data = CMSG_DATA(c);
+                for (size_t i = 0; i < count; ++i) {
+                    int fd = -1;
+                    std::memcpy(&fd, data + i * sizeof(int), sizeof(int));
+                    if (fd >= 0) fds.push_back(fd);
+                }
+            }
         }
     }
-    return -1;
+
+    if (r <= 0 || buf != 'H' || (msg.msg_flags & MSG_CTRUNC) != 0 || fds.empty()) {
+        for (int fd : fds) close(fd);
+        return -1;
+    }
+    int kept = fds[0];
+    for (size_t i = 1; i < fds.size(); ++i) {
+        close(fds[i]);
+    }
+    return kept;
 }
 
 struct ClientConn {
@@ -1310,6 +1448,7 @@ struct ClientConn {
     allyfg::ShmRegion* shm = nullptr;
     std::string app_name;
     uint32_t pid = 0;
+    uint64_t conn_id = 0;
 
     ~ClientConn() {
         if (shm && shm != MAP_FAILED) munmap(shm, sizeof(allyfg::ShmRegion));
@@ -1347,10 +1486,20 @@ int main(int argc, char** argv) {
 
     setenv("XILINX_XRT", runtime_dir.c_str(), 1);
 
-    NpuEngine engine(base_dir, model_dir, runtime_dir, ep_lib);
+    std::unique_ptr<NpuEngine> engine_ptr;
+    try {
+        engine_ptr = std::make_unique<NpuEngine>(base_dir, model_dir, runtime_dir, ep_lib);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[ally-fg-npud] Engine init failed: %s\n", e.what());
+        return 1;
+    }
+    NpuEngine& engine = *engine_ptr;
 
     if (bench_mode) {
         auto run_xdna_bench = [&]() {
+            if (!engine.has_xdna_model()) {
+                throw std::runtime_error("XDNA-VFI v1 ONNX model not installed");
+            }
             const uint32_t w = allyfg::XV_ENC_W;
             const uint32_t h = allyfg::XV_ENC_H;
             auto slot = std::make_unique<allyfg::ShmSlot>();
@@ -1382,15 +1531,23 @@ int main(int argc, char** argv) {
                 fill((k % 2) ? 8.0f : 0.0f, (k % 2) ? 4.0f : 0.0f);
                 slot->seq = 3 + k;
                 engine.process_slot(*slot);
+                if (slot->status != 0 || slot->ready == 0) {
+                    throw std::runtime_error("XDNA-VFI bench frame failed");
+                }
                 sum_npu += slot->npu_ms;
                 sum_cpu += slot->cpu_glue_ms;
             }
             double avg_npu = sum_npu / 20.0;
             double avg_cpu = sum_cpu / 20.0;
+            double avg_tot = avg_npu + avg_cpu;
+            double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
             std::printf("BENCH XDNA-VFI v1: npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
-                        avg_npu, avg_cpu, avg_npu + avg_cpu, 1000.0 / (avg_npu + avg_cpu));
+                        avg_npu, avg_cpu, avg_tot, fps);
         };
         auto run_sr_bench = [&]() {
+            if (!engine.has_sr_model()) {
+                throw std::runtime_error("XDNA-TSR-1.5x ONNX model not installed");
+            }
             auto slot = std::make_unique<allyfg::SrShmSlot>();
             std::memset(slot.get(), 0, sizeof(*slot));
             slot->gen = 777;
@@ -1406,15 +1563,23 @@ int main(int argc, char** argv) {
                 slot->in_pixels[0] = static_cast<uint8_t>(k);
                 slot->seq = 3 + k;
                 engine.process_sr_slot(*slot);
+                if (slot->status != 0 || slot->ready == 0) {
+                    throw std::runtime_error("XDNA-TSR bench frame failed");
+                }
                 sum_npu += slot->npu_ms;
                 sum_cpu += slot->cpu_glue_ms;
             }
             double avg_npu = sum_npu / 20.0;
             double avg_cpu = sum_cpu / 20.0;
+            double avg_tot = avg_npu + avg_cpu;
+            double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
             std::printf("BENCH XDNA-TSR 1.5x: npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
-                        avg_npu, avg_cpu, avg_npu + avg_cpu, 1000.0 / (avg_npu + avg_cpu));
+                        avg_npu, avg_cpu, avg_tot, fps);
         };
         auto run_omni_bench = [&]() {
+            if (!engine.has_omni_model()) {
+                throw std::runtime_error("XDNA-Omni v1 ONNX model not installed");
+            }
             auto sr_slot = std::make_unique<allyfg::SrShmSlot>();
             auto fg_slot = std::make_unique<allyfg::ShmSlot>();
             std::memset(sr_slot.get(), 0, sizeof(*sr_slot));
@@ -1434,13 +1599,18 @@ int main(int argc, char** argv) {
                 sr_slot->in_pixels[0] = static_cast<uint8_t>(k);
                 sr_slot->seq = fg_slot->seq = 3 + k;
                 engine.process_omni_slot(*sr_slot, *fg_slot);
+                if (sr_slot->status != 0 || sr_slot->ready == 0) {
+                    throw std::runtime_error("XDNA-Omni bench frame failed");
+                }
                 sum_npu += sr_slot->npu_ms;
                 sum_cpu += sr_slot->cpu_glue_ms;
             }
             double avg_npu = sum_npu / 20.0;
             double avg_cpu = sum_cpu / 20.0;
+            double avg_tot = avg_npu + avg_cpu;
+            double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
             std::printf("BENCH XDNA-Omni v1 (SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
-                        avg_npu, avg_cpu, avg_npu + avg_cpu, 1000.0 / (avg_npu + avg_cpu));
+                        avg_npu, avg_cpu, avg_tot, fps);
         };
         try {
             if (bench_model == "xdna") {
@@ -1455,7 +1625,8 @@ int main(int argc, char** argv) {
                 if (engine.has_omni_model()) run_omni_bench();
             } else {
                 if (engine.has_omni_model()) run_omni_bench();
-                else run_xdna_bench();
+                else if (engine.has_xdna_model()) run_xdna_bench();
+                else run_sr_bench();
             }
             return 0;
         } catch (const std::exception& e) {
@@ -1464,33 +1635,58 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
+    // Install SIGINT/SIGTERM without SA_RESTART so blocking syscalls wake cleanly on shutdown
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
 
-    unlink(sock_path.c_str());
-    int listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (listen_fd < 0) {
-        std::perror("socket");
-        return 1;
-    }
     struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (sock_path.size() >= sizeof(addr.sun_path)) {
         std::fprintf(stderr, "Socket path too long: %s\n", sock_path.c_str());
         return 1;
     }
-    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-    if (bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
-        std::perror("bind");
-        close(listen_fd);
+
+    // Acquire exclusive instance lock BEFORE unlinking/binding socket so two daemons never clobber each other
+    std::string lock_path = sock_path + ".lock";
+    int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0) {
+        std::perror("open lockfile");
         return 1;
     }
-    chmod(sock_path.c_str(), 0666);
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        std::fprintf(stderr, "[ally-fg-npud] Another instance is already running on %s\n", sock_path.c_str());
+        close(lock_fd);
+        return 1;
+    }
+
+    unlink(sock_path.c_str());
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) {
+        std::perror("socket");
+        close(lock_fd);
+        return 1;
+    }
+    std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    mode_t old_umask = umask(0077);
+    int bind_rc = bind(listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    umask(old_umask);
+    if (bind_rc < 0) {
+        std::perror("bind");
+        close(listen_fd);
+        close(lock_fd);
+        return 1;
+    }
+    chmod(sock_path.c_str(), 0600);
     if (listen(listen_fd, 8) < 0) {
         std::perror("listen");
         close(listen_fd);
         unlink(sock_path.c_str());
+        close(lock_fd);
         return 1;
     }
 
@@ -1529,13 +1725,35 @@ int main(int argc, char** argv) {
                  engine.has_omni_model() ? "yes" : "no");
     std::fflush(stderr);
 
+    static constexpr size_t MAX_CLIENTS = 16;
     std::vector<std::unique_ptr<ClientConn>> clients;
-    auto last_activity = Clock::now();
+    uint64_t next_conn_id = 1;
+    uint64_t active_conn_id = 0;
+    auto last_npu_work = Clock::now();
     auto last_stats_write = Clock::now();
     float ema_npu_ms = 0.0f;
     float ema_cpu_ms = 0.0f;
     float ema_sr_npu_ms = 0.0f;
     float ema_sr_cpu_ms = 0.0f;
+
+    auto reset_telemetry_idle = [&]() {
+        tel.state = "idle";
+        tel.client_pid = 0;
+        tel.app_name.clear();
+        tel.fg_active = false;
+        tel.sr_active = false;
+        tel.real_fps = 0.0f;
+        tel.out_fps = 0.0f;
+        ema_npu_ms = 0.0f;
+        ema_cpu_ms = 0.0f;
+        ema_sr_npu_ms = 0.0f;
+        ema_sr_cpu_ms = 0.0f;
+        tel.npu_ms = 0.0f;
+        tel.cpu_glue_ms = 0.0f;
+        tel.sr_npu_ms = 0.0f;
+        tel.sr_cpu_ms = 0.0f;
+        active_conn_id = 0;
+    };
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         std::vector<struct pollfd> pfds;
@@ -1555,38 +1773,66 @@ int main(int argc, char** argv) {
         if (pfds[0].revents & POLLIN) {
             int cfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
             if (cfd >= 0) {
-                int shm_fd = recv_memfd(cfd);
+                // Bound every client recv/send so a stalled/malicious peer can never freeze the daemon
+                struct timeval tv{0, 300000};
+                setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
                 bool ok = false;
-                if (shm_fd >= 0) {
-                    void* ptr = mmap(nullptr, sizeof(allyfg::ShmRegion), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-                    if (ptr != MAP_FAILED) {
-                        auto* reg = static_cast<allyfg::ShmRegion*>(ptr);
-                        if (reg->magic == allyfg::IPC_MAGIC && reg->version == allyfg::IPC_VERSION) {
-                            auto conn = std::make_unique<ClientConn>();
-                            conn->fd = cfd;
-                            conn->shm_fd = shm_fd;
-                            conn->shm = reg;
-                            conn->pid = reg->client_pid;
-                            reg->has_sr_model = engine.has_sr_model() ? 1u : 0u;
-                            reg->app_name[sizeof(reg->app_name) - 1] = '\0';
-                            conn->app_name = reg->app_name;
-                            char ack = 'K';
-                            if (write_exact(cfd, &ack, 1)) {
-                                std::fprintf(stderr, "[ally-fg-npud] Client connected: pid=%u app=%s\n",
-                                             conn->pid, conn->app_name.c_str());
-                                std::fflush(stderr);
-                                engine.reset_ring();
-                                clients.push_back(std::move(conn));
-                                last_activity = Clock::now();
-                                ok = true;
+                struct ucred cred{};
+                socklen_t cred_len = sizeof(cred);
+                const bool cred_ok = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0
+                                   && cred.uid == geteuid());
+
+                if (cred_ok && clients.size() < MAX_CLIENTS) {
+                    int shm_fd = recv_memfd(cfd);
+                    if (shm_fd >= 0) {
+                        struct stat st{};
+                        int seals = fcntl(shm_fd, F_GET_SEALS);
+                        const bool shm_valid = (fstat(shm_fd, &st) == 0)
+                                            && S_ISREG(st.st_mode)
+                                            && st.st_size >= static_cast<off_t>(sizeof(allyfg::ShmRegion))
+                                            && seals >= 0
+                                            && (seals & F_SEAL_SHRINK) != 0;
+                        void* ptr = shm_valid
+                            ? mmap(nullptr, sizeof(allyfg::ShmRegion), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0)
+                            : MAP_FAILED;
+                        if (ptr != MAP_FAILED) {
+                            auto* reg = static_cast<allyfg::ShmRegion*>(ptr);
+                            if (reg->magic == allyfg::IPC_MAGIC && reg->version == allyfg::IPC_VERSION) {
+                                reg->has_sr_model = (engine.has_sr_model() || engine.has_omni_model()) ? 1u : 0u;
+                                char name_buf[sizeof(reg->app_name)] = {};
+                                std::memcpy(name_buf, reg->app_name, sizeof(name_buf));
+                                name_buf[sizeof(name_buf) - 1] = '\0';
+                                uint32_t peer_pid = (cred.pid > 0) ? static_cast<uint32_t>(cred.pid) : reg->client_pid;
+
+                                char ack = 'K';
+                                if (write_exact(cfd, &ack, 1)) {
+                                    auto conn = std::make_unique<ClientConn>();
+                                    conn->fd = cfd;
+                                    conn->shm_fd = shm_fd;
+                                    conn->shm = reg;
+                                    conn->pid = peer_pid;
+                                    conn->app_name = name_buf;
+                                    conn->conn_id = next_conn_id++;
+                                    cfd = -1;
+                                    shm_fd = -1;
+                                    std::fprintf(stderr, "[ally-fg-npud] Client connected: id=%llu pid=%u app=%s\n",
+                                                 static_cast<unsigned long long>(conn->conn_id),
+                                                 conn->pid, conn->app_name.c_str());
+                                    std::fflush(stderr);
+                                    clients.push_back(std::move(conn));
+                                    ok = true;
+                                }
                             }
-                        } else {
-                            munmap(ptr, sizeof(allyfg::ShmRegion));
+                            if (!ok) {
+                                munmap(ptr, sizeof(allyfg::ShmRegion));
+                            }
                         }
+                        if (shm_fd >= 0) close(shm_fd);
                     }
-                    if (!ok) close(shm_fd);
                 }
-                if (!ok) {
+                if (!ok && cfd >= 0) {
                     char nak = 'E';
                     (void)write_exact(cfd, &nak, 1);
                     close(cfd);
@@ -1608,23 +1854,39 @@ int main(int argc, char** argv) {
                 if (!read_exact(c->fd, &req, sizeof(req))) {
                     drop = true;
                 } else {
-                    last_activity = Clock::now();
                     allyfg::IpcResp resp{0, req.slot};
-                    if (req.op == allyfg::OP_RESET) {
-                        engine.reset_ring();
+                    bool update_tel = false;
+                    if (req.op == allyfg::OP_PING) {
+                        resp.status = 0;
+                    } else if (req.op == allyfg::OP_RESET) {
+                        engine.reset_vfi_ring();
+                        engine.reset_omni_ring();
                         tel.fg_active = req.active != 0;
+                        if (!tel.fg_active && !tel.sr_active) {
+                            tel.state = "idle";
+                        }
+                        update_tel = true;
                     } else if (req.op == allyfg::OP_SR_RESET) {
                         engine.reset_sr_ring();
+                        engine.reset_omni_ring();
                         tel.sr_active = req.active != 0;
+                        if (!tel.fg_active && !tel.sr_active) {
+                            tel.state = "idle";
+                        }
+                        update_tel = true;
                     } else if (req.op == allyfg::OP_SR_PROCESS) {
+                        last_npu_work = Clock::now();
+                        active_conn_id = c->conn_id;
+                        update_tel = true;
                         if (req.slot >= allyfg::SHM_SLOTS) {
                             resp.status = 1;
                         } else {
                             try {
                                 auto& sr_slot = c->shm->sr_slots[req.slot];
-                                engine.process_sr_slot(sr_slot, c->pid);
+                                engine.process_sr_slot(sr_slot, c->conn_id);
                                 tel.npu_loaded = engine.is_loaded();
-                                tel.has_sr_model = engine.has_sr_model();
+                                tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
+                                tel.model = "xdna_tsr";
                                 tel.sr_active = sr_slot.ready != 0;
                                 if (sr_slot.ready) {
                                     tel.state = "active";
@@ -1646,6 +1908,9 @@ int main(int argc, char** argv) {
                             }
                         }
                     } else if (req.op == allyfg::OP_SR_FG_PROCESS) {
+                        last_npu_work = Clock::now();
+                        active_conn_id = c->conn_id;
+                        update_tel = true;
                         if (req.slot >= allyfg::SHM_SLOTS) {
                             resp.status = 1;
                         } else {
@@ -1658,7 +1923,7 @@ int main(int argc, char** argv) {
                                 // Single-pass fused XDNA-Omni v1 (SR + 320x180 VFI in 1 NPU call!)
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
-                                    engine.process_omni_slot(sr_slot, fg_slot, c->pid);
+                                    engine.process_omni_slot(sr_slot, fg_slot, c->conn_id);
                                     if (engine.active_model_id() != prev_m) {
                                         ema_npu_ms = 0.0f;
                                         ema_cpu_ms = 0.0f;
@@ -1677,39 +1942,47 @@ int main(int argc, char** argv) {
                                         ema_sr_cpu_ms = ema_cpu_ms;
                                     }
                                 } catch (const std::exception& e) {
+                                    engine.unload();
                                     resp.status = 2;
                                     fg_slot.status = 2;
+                                    fg_slot.ready = 0;
                                     sr_slot.status = 2;
+                                    sr_slot.ready = 0;
+                                    tel.npu_loaded = false;
+                                    tel.fg_active = false;
+                                    tel.sr_active = false;
                                     tel.state = "error";
                                     tel.last_error = e.what();
                                     write_stats(stats_path, tel);
-                                    std::fprintf(stderr, "[ally-fg-npud] XDNA-Omni error: %s\n", e.what());
+                                    std::fprintf(stderr, "[ally-fg-npud] XDNA-Omni error (unloaded for recovery): %s\n", e.what());
                                     std::fflush(stderr);
-                                    (void)write_exact(c->fd, &resp, sizeof(resp));
-                                    close(listen_fd);
-                                    unlink(sock_path.c_str());
-                                    _exit(2);
                                 }
                             } else {
-                                // Fallback: sequential XDNA-TSR + XDNA-VFI
-                                try {
-                                    engine.process_sr_slot(sr_slot, c->pid);
-                                    tel.has_sr_model = engine.has_sr_model();
-                                    tel.sr_active = sr_slot.ready != 0;
-                                    if (sr_slot.ready && sr_slot.npu_ms > 0.0f) {
-                                        ema_sr_npu_ms = (ema_sr_npu_ms == 0.0f) ? sr_slot.npu_ms : (ema_sr_npu_ms * 0.85f + sr_slot.npu_ms * 0.15f);
-                                        ema_sr_cpu_ms = (ema_sr_cpu_ms == 0.0f) ? sr_slot.cpu_glue_ms : (ema_sr_cpu_ms * 0.85f + sr_slot.cpu_glue_ms * 0.15f);
+                                // Fallback: sequential XDNA-TSR + XDNA-VFI (skip SR if XRT can't hold both concurrently)
+                                if (!engine.concurrent_sr_vfi_unsupported() && engine.has_sr_model()) {
+                                    try {
+                                        engine.process_sr_slot(sr_slot, c->conn_id);
+                                        tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
+                                        tel.sr_active = sr_slot.ready != 0;
+                                        if (sr_slot.ready && sr_slot.npu_ms > 0.0f) {
+                                            ema_sr_npu_ms = (ema_sr_npu_ms == 0.0f) ? sr_slot.npu_ms : (ema_sr_npu_ms * 0.85f + sr_slot.npu_ms * 0.15f);
+                                            ema_sr_cpu_ms = (ema_sr_cpu_ms == 0.0f) ? sr_slot.cpu_glue_ms : (ema_sr_cpu_ms * 0.85f + sr_slot.cpu_glue_ms * 0.15f);
+                                        }
+                                    } catch (const std::exception& e) {
+                                        sr_slot.status = 2;
+                                        sr_slot.ready = 0;
+                                        tel.sr_active = false;
+                                        std::fprintf(stderr, "[ally-fg-npud] NPU SR error in SR+FG (falling back to spatial): %s\n", e.what());
+                                        std::fflush(stderr);
                                     }
-                                } catch (const std::exception& e) {
-                                    sr_slot.status = 2;
+                                } else {
+                                    sr_slot.status = 1;
                                     sr_slot.ready = 0;
                                     tel.sr_active = false;
-                                    std::fprintf(stderr, "[ally-fg-npud] NPU SR error in SR+FG (falling back to spatial): %s\n", e.what());
-                                    std::fflush(stderr);
                                 }
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
-                                    engine.process_slot(fg_slot, c->pid);
+                                    engine.process_slot(fg_slot, c->conn_id);
                                     if (engine.active_model_id() != prev_m) {
                                         ema_npu_ms = 0.0f;
                                         ema_cpu_ms = 0.0f;
@@ -1724,28 +1997,32 @@ int main(int argc, char** argv) {
                                         ema_cpu_ms = (ema_cpu_ms == 0.0f) ? fg_slot.cpu_glue_ms : (ema_cpu_ms * 0.85f + fg_slot.cpu_glue_ms * 0.15f);
                                     }
                                 } catch (const std::exception& e) {
+                                    engine.unload();
                                     resp.status = 2;
                                     fg_slot.status = 2;
+                                    fg_slot.ready = 0;
+                                    tel.npu_loaded = false;
+                                    tel.fg_active = false;
                                     tel.state = "error";
                                     tel.last_error = e.what();
                                     write_stats(stats_path, tel);
-                                    std::fprintf(stderr, "[ally-fg-npud] NPU FG error: %s\n", e.what());
+                                    std::fprintf(stderr, "[ally-fg-npud] NPU FG error (unloaded for recovery): %s\n", e.what());
                                     std::fflush(stderr);
-                                    (void)write_exact(c->fd, &resp, sizeof(resp));
-                                    close(listen_fd);
-                                    unlink(sock_path.c_str());
-                                    _exit(2);
                                 }
                             }
                         }
                     } else if (req.op == allyfg::OP_PROCESS) {
+                        last_npu_work = Clock::now();
+                        active_conn_id = c->conn_id;
+                        update_tel = true;
+                        tel.sr_active = false;
                         if (req.slot >= allyfg::SHM_SLOTS) {
                             resp.status = 1;
                         } else {
                             try {
                                 auto& slot = c->shm->slots[req.slot];
                                 uint32_t prev_m = engine.active_model_id();
-                                engine.process_slot(slot, c->pid);
+                                engine.process_slot(slot, c->conn_id);
                                 if (engine.active_model_id() != prev_m) {
                                     ema_npu_ms = 0.0f;
                                     ema_cpu_ms = 0.0f;
@@ -1759,59 +2036,53 @@ int main(int argc, char** argv) {
                                     ema_cpu_ms = (ema_cpu_ms == 0.0f) ? slot.cpu_glue_ms : (ema_cpu_ms * 0.85f + slot.cpu_glue_ms * 0.15f);
                                 }
                             } catch (const std::exception& e) {
+                                engine.unload();
                                 resp.status = 2;
                                 c->shm->slots[req.slot].status = 2;
+                                c->shm->slots[req.slot].ready = 0;
+                                tel.npu_loaded = false;
+                                tel.fg_active = false;
                                 tel.state = "error";
                                 tel.last_error = e.what();
                                 write_stats(stats_path, tel);
-                                std::fprintf(stderr, "[ally-fg-npud] NPU error: %s\n", e.what());
+                                std::fprintf(stderr, "[ally-fg-npud] NPU error (unloaded for recovery): %s\n", e.what());
                                 std::fflush(stderr);
-                                (void)write_exact(c->fd, &resp, sizeof(resp));
-                                close(listen_fd);
-                                unlink(sock_path.c_str());
-                                _exit(2);
                             }
                         }
+                    } else {
+                        resp.status = 1;
                     }
-                    tel.client_pid = c->pid;
-                    tel.app_name = c->app_name;
-                    tel.real_fps = req.real_fps;
-                    tel.out_fps = req.out_fps;
-                    tel.mult = req.mult;
-                    if (req.op == allyfg::OP_PROCESS || req.op == allyfg::OP_RESET) {
-                        tel.fg_active = req.active != 0;
+                    if (update_tel) {
+                        tel.client_pid = c->pid;
+                        tel.app_name = c->app_name;
+                        tel.real_fps = safe_float(req.real_fps);
+                        tel.out_fps = safe_float(req.out_fps);
+                        tel.mult = req.mult;
+                        if (req.op == allyfg::OP_PROCESS && resp.status == 0) {
+                            tel.fg_active = req.active != 0;
+                        }
+                        tel.npu_ms = ema_npu_ms;
+                        tel.cpu_glue_ms = ema_cpu_ms;
+                        tel.sr_npu_ms = ema_sr_npu_ms;
+                        tel.sr_cpu_ms = ema_sr_cpu_ms;
                     }
-                    tel.npu_ms = ema_npu_ms;
-                    tel.cpu_glue_ms = ema_cpu_ms;
-                    tel.sr_npu_ms = ema_sr_npu_ms;
-                    tel.sr_cpu_ms = ema_sr_cpu_ms;
                     if (!write_exact(c->fd, &resp, sizeof(resp))) {
                         drop = true;
                     }
                 }
             }
             if (drop) {
-                std::fprintf(stderr, "[ally-fg-npud] Client disconnected: pid=%u app=%s\n",
-                             c->pid, c->app_name.c_str());
+                const uint64_t dropped_id = c->conn_id;
+                std::fprintf(stderr, "[ally-fg-npud] Client disconnected: id=%llu pid=%u app=%s\n",
+                             static_cast<unsigned long long>(dropped_id), c->pid, c->app_name.c_str());
                 std::fflush(stderr);
                 clients.erase(clients.begin() + static_cast<ptrdiff_t>(i));
-                engine.reset_ring();
                 if (clients.empty()) {
-                    tel.state = "idle";
-                    tel.client_pid = 0;
-                    tel.app_name.clear();
-                    tel.fg_active = false;
-                    tel.sr_active = false;
-                    tel.real_fps = 0.0f;
-                    tel.out_fps = 0.0f;
-                    ema_npu_ms = 0.0f;
-                    ema_cpu_ms = 0.0f;
-                    ema_sr_npu_ms = 0.0f;
-                    ema_sr_cpu_ms = 0.0f;
-                    tel.npu_ms = 0.0f;
-                    tel.cpu_glue_ms = 0.0f;
-                    tel.sr_npu_ms = 0.0f;
-                    tel.sr_cpu_ms = 0.0f;
+                    engine.reset_ring();
+                    reset_telemetry_idle();
+                    write_stats(stats_path, tel);
+                } else if (dropped_id == active_conn_id) {
+                    reset_telemetry_idle();
                     write_stats(stats_path, tel);
                 }
                 break;
@@ -1820,8 +2091,8 @@ int main(int argc, char** argv) {
         }
 
         auto now = Clock::now();
-        if (clients.empty() && engine.is_loaded() && idle_unload_sec > 0 &&
-            std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count() >= idle_unload_sec) {
+        if (engine.is_loaded() && idle_unload_sec > 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - last_npu_work).count() >= idle_unload_sec) {
             engine.unload();
             tel.npu_loaded = false;
             write_stats(stats_path, tel);
@@ -1837,5 +2108,6 @@ int main(int argc, char** argv) {
     close(listen_fd);
     unlink(sock_path.c_str());
     unlink(stats_path.c_str());
+    close(lock_fd);
     return 0;
 }

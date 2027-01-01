@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -47,11 +48,25 @@ inline std::string config_file_path() {
     if (const char* env = std::getenv("ALLY_FG_CONFIG"); env && env[0] != '\0') {
         return std::string(env);
     }
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
-        return std::string(xdg) + "/ally-fg/config.ini";
-    }
+    // Prefer $HOME/.config/ally-fg/config.ini (where Decky plugin/main.py always writes),
+    // falling back to $XDG_CONFIG_HOME only if $HOME's config does not exist (e.g. Flatpak/Heroic).
+    std::string home_cfg;
     if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        return std::string(home) + "/.config/ally-fg/config.ini";
+        home_cfg = std::string(home) + "/.config/ally-fg/config.ini";
+        struct stat st{};
+        if (stat(home_cfg.c_str(), &st) == 0) {
+            return home_cfg;
+        }
+    }
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
+        std::string xdg_cfg = std::string(xdg) + "/ally-fg/config.ini";
+        struct stat st{};
+        if (home_cfg.empty() || stat(xdg_cfg.c_str(), &st) == 0) {
+            return xdg_cfg;
+        }
+    }
+    if (!home_cfg.empty()) {
+        return home_cfg;
     }
     return "/tmp/ally-fg-config.ini";
 }
@@ -111,9 +126,12 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
             cfg.upscale_target = UpscaleTargetCfg::Auto;
         }
     } else if (k == "upscale_sharpness" || k == "sr_sharpness") {
-        float s = std::strtof(v.c_str(), nullptr);
-        if (s > 1.0f) s *= 0.01f; // accept either 0..1 or 0..100
-        cfg.upscale_sharpness = std::clamp(s, 0.0f, 1.0f);
+        char* end = nullptr;
+        float s = std::strtof(v.c_str(), &end);
+        if (end != v.c_str() && std::isfinite(s)) {
+            if (s > 1.0f) s *= 0.01f; // accept either 0..1 or 0..100
+            cfg.upscale_sharpness = std::clamp(s, 0.0f, 1.0f);
+        }
     } else if (k == "split_screen" || k == "split") {
         cfg.split_screen = parse_bool(v, cfg.split_screen);
     } else if (k == "debug_log" || k == "debug") {
@@ -205,6 +223,8 @@ inline bool has_explicit_app_profile(const std::vector<std::string>& match_keys)
     while (std::getline(f, line)) {
         auto hash = line.find('#');
         if (hash != std::string::npos) line.resize(hash);
+        auto semi = line.find(';');
+        if (semi != std::string::npos) line.resize(semi);
         line = trim_str(line);
         if (line.size() >= 3 && line.front() == '[' && line.back() == ']') {
             std::string sec = lower_str(trim_str(line.substr(1, line.size() - 2)));
@@ -233,8 +253,11 @@ public:
             }
             return false;
         }
-        if (!has_file_ || st.st_mtim.tv_sec != mtime_sec_ || st.st_mtim.tv_nsec != mtime_nsec_) {
+        if (!has_file_ || st.st_ino != ino_ || st.st_size != size_
+            || st.st_mtim.tv_sec != mtime_sec_ || st.st_mtim.tv_nsec != mtime_nsec_) {
             has_file_ = true;
+            ino_ = st.st_ino;
+            size_ = st.st_size;
             mtime_sec_ = st.st_mtim.tv_sec;
             mtime_nsec_ = st.st_mtim.tv_nsec;
             cfg_ = load_config(match_keys_);
@@ -247,6 +270,8 @@ public:
         struct stat st{};
         if (stat(path_.c_str(), &st) == 0) {
             has_file_ = true;
+            ino_ = st.st_ino;
+            size_ = st.st_size;
             mtime_sec_ = st.st_mtim.tv_sec;
             mtime_nsec_ = st.st_mtim.tv_nsec;
         } else {
@@ -262,6 +287,8 @@ private:
     std::string path_;
     Config      cfg_;
     bool        has_file_   = false;
+    ino_t       ino_        = 0;
+    off_t       size_       = 0;
     time_t      mtime_sec_  = 0;
     long        mtime_nsec_ = 0;
 };

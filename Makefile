@@ -49,6 +49,7 @@ zip: all
 
 test:
 	$(PYTHON) -m py_compile plugin/main.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
+	bash -n tools/enable-steamos-npu.sh plugin/install.sh
 	$(PYTHON) -m unittest discover -s tests -v
 	@if [ -f "$(LAYER_SO)" ]; then \
 		mkdir -p build && \

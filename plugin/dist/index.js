@@ -47,15 +47,22 @@ function currentGame() {
 }
 
 // Debounced draft slider: keeps focus intact and never snaps back mid-adjustment.
-function useDraftSlider(send, gen, setSt, setErr, refresh) {
+function useDraftSlider(send, gen, setSt, setErr, resetKey) {
     const [draft, setDraft] = React.useState(null);
     const timer = React.useRef(null);
     const moves = React.useRef(0);
-    const sendRef = React.useRef(send);
-    sendRef.current = send;
+    React.useEffect(() => {
+        if (timer.current) {
+            clearTimeout(timer.current);
+            timer.current = null;
+        }
+        moves.current++;
+        setDraft(null);
+    }, [resetKey]);
     React.useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
     const onChange = (value) => {
         const move = ++moves.current;
+        const sendNow = send;
         gen.current++;
         setDraft(value);
         if (timer.current) clearTimeout(timer.current);
@@ -65,20 +72,19 @@ function useDraftSlider(send, gen, setSt, setErr, refresh) {
             let next = null;
             let error = null;
             try {
-                next = await sendRef.current(value);
+                next = await sendNow(value);
             } catch (e) {
                 error = String(e);
             }
-            const untouched = gen.current === started;
-            gen.current++;
             if (move !== moves.current) return;
-            if (next && untouched) {
-                lastState = next;
-                setSt(next);
-            } else if (next) {
-                refresh();
+            if (gen.current === started) {
+                gen.current++;
+                if (next) {
+                    lastState = next;
+                    setSt(next);
+                }
+                setErr(error);
             }
-            setErr(error);
             setDraft(null);
         }, 150);
     };
@@ -119,8 +125,12 @@ function statusSummary(st, game) {
     }
     if (srTag) {
         const fps = Math.round(ls.out_fps || ls.real_fps || 0);
-        const srMs = ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms TSR` : " · NPU TSR";
-        return fps > 0 ? `${srTag} · ${fps} FPS${srMs}` : `${srTag}${srMs}`;
+        const usingNpuSr = ls.sr_backend === "xdna_tsr_15x";
+        const d = st.daemon || {};
+        const srMode = usingNpuSr
+            ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms TSR` : " · NPU TSR")
+            : (!d.running ? " · Spatial (daemon off)" : " · Spatial");
+        return fps > 0 ? `${srTag} · ${fps} FPS${srMode}` : `${srTag}${srMode}`;
     }
     if (srWaitingRes) return `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set 720p)`;
     if (rt.npu_status === "permission") return "NPU permission denied";
@@ -182,6 +192,7 @@ function Content() {
             setSt(next);
             setErr(null);
         } catch (e) {
+            if (started !== gen.current) return;
             setErr(String(e));
         }
     };
@@ -201,7 +212,7 @@ function Content() {
             if (opt) lastState = opt;
             return opt;
         });
-        setConfig(patch, targetGameId).then((next) => {
+        setConfig(patch, targetGameId, targetId).then((next) => {
             if (gen.current === started) {
                 gen.current++;
                 lastState = next;
@@ -209,8 +220,10 @@ function Content() {
                 setErr(null);
             }
         }).catch((e) => {
-            setErr(String(e));
-            refresh();
+            if (gen.current === started) {
+                setErr(String(e));
+                refresh();
+            }
         });
     };
 
@@ -225,17 +238,19 @@ function Content() {
                 setErr(null);
             }
         } catch (e) {
-            setErr(String(e));
+            if (gen.current === started) {
+                setErr(String(e));
+            }
         }
     };
 
     const [multDraft, onMult] = useDraftSlider(
-        (v) => setConfig({ multiplier: v }, targetId),
-        gen, setSt, setErr, refresh,
+        (v) => setConfig({ multiplier: v }, targetId, targetId),
+        gen, setSt, setErr, targetId,
     );
     const [gMultDraft, onGMult] = useDraftSlider(
-        (v) => setConfig({ multiplier: v }, null),
-        gen, setSt, setErr, refresh,
+        (v) => setConfig({ multiplier: v }, null, targetId),
+        gen, setSt, setErr, "global",
     );
 
     if (!st) {
@@ -243,6 +258,7 @@ function Content() {
             row("loading", h(DFL.Field, { label: "Status", focusable: true }, err || "Loading…")));
     }
 
+    const staleGame = (st.game_id ?? null) !== (targetId ?? null);
     const cfg = st.config || {};
     const gcfg = st.global_config || {};
     const rt = st.runtime || {};
@@ -250,14 +266,18 @@ function Content() {
     const layerOk = !!(st.layer && st.layer.installed);
     const ls = st.layer_stats || {};
     const ready = !!rt.ready;
+    const controlsDisabled = !ready || staleGame;
     const isActive = (st.stats && st.stats.state === "active" && st.stats.fg_active) || !!ls.sr_active;
     const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && !!ls.lr_w && !!ls.lr_h;
     const activeColor = err || rt.install_error
         ? "#ff6b6b"
         : (srWaitingRes && !isActive ? "#f5c542" : (isActive ? "#58f287" : undefined));
 
+    const srBackendLabel = (st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active)
+        ? "XDNA-Omni NPU"
+        : (ls.sr_backend === "xdna_tsr_15x" ? "XDNA-TSR NPU" : "Spatial (Catmull-Rom)");
     const srDesc = ls.sr_active && ls.lr_w && ls.hr_w
-        ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${(st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active) ? "XDNA-Omni NPU" : "XDNA-TSR NPU"})`
+        ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${srBackendLabel})`
         : (srWaitingRes
             ? `Game is at ${ls.lr_w}×${ls.lr_h} — set game resolution to 720p`
             : (cfg.enabled
@@ -281,8 +301,8 @@ function Content() {
                 label: "NPU Upscaling",
                 description: srDesc,
                 checked: !!cfg.upscale_enabled,
-                disabled: !ready || !layerOk,
-                onChange: (v) => commitConfig(targetId, { upscale_enabled: v, upscale_npu: true, upscale_target: "auto" }),
+                disabled: controlsDisabled || !layerOk,
+                onChange: (v) => commitConfig(targetId, { upscale_enabled: v }),
             })),
             row("enabled", h(DFL.ToggleField, {
                 label: game.id ? "Frame Generation" : "Auto-Enable Frame Gen",
@@ -290,8 +310,8 @@ function Content() {
                     ? "Fused single-pass XDNA-Omni (SR + FG)"
                     : "2× / 3× / 4× optical-flow Frame Gen on NPU",
                 checked: !!cfg.enabled,
-                disabled: !ready,
-                onChange: (v) => commitConfig(targetId, { enabled: v, model: "xdna_vfi", edge_bilateral: true }),
+                disabled: controlsDisabled,
+                onChange: (v) => commitConfig(targetId, { enabled: v }),
             })),
             cfg.enabled
                 ? row("mult", h(DFL.SliderField, {
@@ -303,7 +323,7 @@ function Content() {
                     notchCount: 3,
                     notchLabels: MULT_NOTCHES,
                     notchTicksVisible: true,
-                    disabled: !ready,
+                    disabled: controlsDisabled,
                     onChange: onMult,
                 }))
                 : null),
@@ -316,24 +336,24 @@ function Content() {
                 label: "Async NPU Pipeline",
                 description: cfg.async_npu ? "Overlaps NPU with GPU for max FPS" : "Low-latency sync (lower FPS)",
                 checked: !!cfg.async_npu,
-                disabled: !ready,
+                disabled: controlsDisabled,
                 onChange: (v) => commitConfig(targetId, { async_npu: v }),
             })),
             row("hud", h(DFL.ToggleField, {
                 label: "HUD / Crosshair Lock",
                 description: "Prevents Frame Gen from warping UI elements",
                 checked: !!cfg.hud_lock,
-                disabled: !ready,
+                disabled: controlsDisabled,
                 onChange: (v) => commitConfig(targetId, { hud_lock: v }),
             })),
             row("present", h(DFL.ToggleField, {
                 label: "Force VSync (FIFO)",
                 description: cfg.present_mode === "game" ? "Game default" : "Smooth frame pacing",
                 checked: cfg.present_mode !== "game",
-                disabled: !ready,
+                disabled: controlsDisabled,
                 onChange: (v) => commitConfig(targetId, { present_mode: v ? "fifo" : "game" }),
             })),
-            game.id && st.has_override
+            game.id && st.has_override && !staleGame
                 ? row("reset_game", h(DFL.ButtonItem, {
                     layout: "below",
                     onClick: () => runAction(() => clearGameOverride(game.id)),
@@ -348,14 +368,14 @@ function Content() {
                 row("g_sr_enabled", h(DFL.ToggleField, {
                     label: "Default NPU Upscaling",
                     checked: !!gcfg.upscale_enabled,
-                    disabled: !ready || !layerOk,
-                    onChange: (v) => commitConfig(null, { upscale_enabled: v, upscale_npu: true, upscale_target: "auto" }),
+                    disabled: controlsDisabled || !layerOk,
+                    onChange: (v) => commitConfig(null, { upscale_enabled: v }),
                 })),
                 row("g_enabled", h(DFL.ToggleField, {
                     label: "Auto-Enable Frame Gen",
                     checked: !!gcfg.enabled,
-                    disabled: !ready,
-                    onChange: (v) => commitConfig(null, { enabled: v, model: "xdna_vfi", edge_bilateral: true }),
+                    disabled: controlsDisabled,
+                    onChange: (v) => commitConfig(null, { enabled: v }),
                 })),
                 row("g_mult", h(DFL.SliderField, {
                     label: "Default Multiplier",
@@ -366,7 +386,7 @@ function Content() {
                     notchCount: 3,
                     notchLabels: MULT_NOTCHES,
                     notchTicksVisible: true,
-                    disabled: !ready,
+                    disabled: controlsDisabled,
                     onChange: onGMult,
                 })))
             : null,
@@ -377,7 +397,7 @@ function Content() {
         },
             row("daemon_btn", h(DFL.ButtonItem, {
                 layout: "below",
-                disabled: !ready,
+                disabled: !ready || rt.installing || benching,
                 onClick: () => runAction(() => daemonControl(daemon.running ? "stop" : "start", targetId)),
             }, daemon.running ? "Stop NPU Daemon" : "Start NPU Daemon")),
             row("autostart", h(DFL.ToggleField, {
@@ -387,7 +407,7 @@ function Content() {
             })),
             row("bench", h(DFL.ButtonItem, {
                 layout: "below",
-                disabled: benching || !ready,
+                disabled: benching || !ready || rt.installing,
                 description: st.bench || null,
                 onClick: async () => {
                     setBenching(true);
@@ -400,7 +420,7 @@ function Content() {
             }, benching ? "Benchmarking…" : "Benchmark NPU")),
             row("reinstall", h(DFL.ButtonItem, {
                 layout: "below",
-                disabled: rt.installing || !rt.has_npu_dev,
+                disabled: rt.installing || rt.npu_status !== "ok",
                 onClick: () => runAction(() => installRuntime(targetId)),
             }, rt.installing ? (rt.install_step || "Installing…") : "Reinstall NPU Runtime"))));
 }
@@ -416,7 +436,6 @@ const Icon = () => h("svg", {
 const index = definePlugin(() => ({
     name: manifest.name,
     titleView: h("div", { className: DFL.staticClasses.Title }, manifest.name),
-    alwaysRender: true,
     content: h(Content, null),
     icon: h(Icon, null),
 }));

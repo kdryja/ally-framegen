@@ -37,13 +37,16 @@ vec2  sat2(vec2 v) { return clamp(v, vec2(0.0), vec2(1.0)); }
 
 // Universal 1:1 thin static HUD / 1-2px crosshair lock (~3% HF pixels)
 vec3 lock_thin_static_hud(vec3 out_col, vec2 uv, vec3 raw0, vec3 raw1) {
+    vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
+    vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
+    vec3 o_c  = clamp(out_col, vec3(0.0), vec3(1.0));
     vec3 d1_c = textureLod(td1, uv, 0.0).rgb;
-    vec3 rhf_v = abs(raw1 - d1_c);
+    vec3 rhf_v = abs(r1_c - d1_c);
     float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * 0.3333333;
     if (raw_hf > 0.055) {
-        vec3 re_v = abs(raw0 - raw1);
+        vec3 re_v = abs(r0_c - r1_c);
         float raw_err = (re_v.r + re_v.g + re_v.b) * 0.3333333;
-        vec3 wd_v = abs(out_col - raw1);
+        vec3 wd_v = abs(o_c - r1_c);
         float warp_diff = (wd_v.r + wd_v.g + wd_v.b) * 0.3333333;
         float hud_w = sat((0.05 - raw_err) * 28.5)
                     * sat((raw_hf - 0.055) * 14.0)
@@ -85,14 +88,16 @@ void compute_bilateral_2x2(
     vec2 uv11 = (vec2(p11) + vec2(0.5)) * inv_fsz;
 
     float om_a = 1.0 - a;
-    vec3 d0_00 = raw0 - textureLod(td0, uv00, 0.0).rgb;
-    vec3 d1_00 = raw1 - textureLod(td1, uv00, 0.0).rgb;
-    vec3 d0_10 = raw0 - textureLod(td0, uv10, 0.0).rgb;
-    vec3 d1_10 = raw1 - textureLod(td1, uv10, 0.0).rgb;
-    vec3 d0_01 = raw0 - textureLod(td0, uv01, 0.0).rgb;
-    vec3 d1_01 = raw1 - textureLod(td1, uv01, 0.0).rgb;
-    vec3 d0_11 = raw0 - textureLod(td0, uv11, 0.0).rgb;
-    vec3 d1_11 = raw1 - textureLod(td1, uv11, 0.0).rgb;
+    vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
+    vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
+    vec3 d0_00 = r0_c - textureLod(td0, uv00, 0.0).rgb;
+    vec3 d1_00 = r1_c - textureLod(td1, uv00, 0.0).rgb;
+    vec3 d0_10 = r0_c - textureLod(td0, uv10, 0.0).rgb;
+    vec3 d1_10 = r1_c - textureLod(td1, uv10, 0.0).rgb;
+    vec3 d0_01 = r0_c - textureLod(td0, uv01, 0.0).rgb;
+    vec3 d1_01 = r1_c - textureLod(td1, uv01, 0.0).rgb;
+    vec3 d0_11 = r0_c - textureLod(td0, uv11, 0.0).rgb;
+    vec3 d1_11 = r1_c - textureLod(td1, uv11, 0.0).rgb;
 
     float e00 = om_a * dot(d0_00, d0_00) + a * dot(d1_00, d1_00);
     float e10 = om_a * dot(d0_10, d0_10) + a * dot(d1_10, d1_10);
@@ -178,18 +183,20 @@ void main() {
             float wa1 = u1 ? w1a : 0.0;
 
             if (hud_lock && u0 && u1) {
-                vec3 dv = abs(c0a - c1a);
+                vec3 c0_c = clamp(c0a, vec3(0.0), vec3(1.0));
+                vec3 c1_c = clamp(c1a, vec3(0.0), vec3(1.0));
+                vec3 dv = abs(c0_c - c1_c);
                 float derr = (dv.r + dv.g + dv.b) * 0.3333333;
                 if (derr > 0.06) {
                     float eg = sat((derr - 0.06) * 20.0);
-                    vec3 s0_t1 = textureLod(t1, uv0a, 0.0).rgb;
-                    vec3 s1_t0 = textureLod(t0, uv1a, 0.0).rgb;
+                    vec3 s0_t1 = clamp(textureLod(t1, uv0a, 0.0).rgb, vec3(0.0), vec3(1.0));
+                    vec3 s1_t0 = clamp(textureLod(t0, uv1a, 0.0).rgb, vec3(0.0), vec3(1.0));
                     vec3 d0_c  = textureLod(td0, uv0a, 0.0).rgb;
                     vec3 d1_c  = textureLod(td1, uv1a, 0.0).rgb;
-                    vec3 ea0v = abs(c0a - s0_t1); float e0 = (ea0v.r + ea0v.g + ea0v.b) * 0.3333333;
-                    vec3 ea1v = abs(c1a - s1_t0); float e1 = (ea1v.r + ea1v.g + ea1v.b) * 0.3333333;
-                    vec3 hf0v = abs(c0a - d0_c);  float hf0 = (hf0v.r + hf0v.g + hf0v.b) * 0.3333333;
-                    vec3 hf1v = abs(c1a - d1_c);  float hf1 = (hf1v.r + hf1v.g + hf1v.b) * 0.3333333;
+                    vec3 ea0v = abs(c0_c - s0_t1); float e0 = (ea0v.r + ea0v.g + ea0v.b) * 0.3333333;
+                    vec3 ea1v = abs(c1_c - s1_t0); float e1 = (ea1v.r + ea1v.g + ea1v.b) * 0.3333333;
+                    vec3 hf0v = abs(c0_c - d0_c);  float hf0 = (hf0v.r + hf0v.g + hf0v.b) * 0.3333333;
+                    vec3 hf1v = abs(c1_c - d1_c);  float hf1 = (hf1v.r + hf1v.g + hf1v.b) * 0.3333333;
                     float g0 = sat((0.055 - e0) * 25.0) * sat((hf0 - 0.055) * 14.0) * eg;
                     float g1 = sat((0.055 - e1) * 25.0) * sat((hf1 - 0.055) * 14.0) * eg;
                     wa0 *= (1.0 - g0);

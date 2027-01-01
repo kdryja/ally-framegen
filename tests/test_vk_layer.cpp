@@ -2,10 +2,12 @@
 // coexistence with strict downstream implicit layers (e.g., lsfg-vk 2.x, openfg).
 
 #define VK_NO_PROTOTYPES
+#include "../common/config.hpp"
 #include "../third_party/include/vulkan/vk_layer.h"
 #include "../third_party/include/vulkan/vulkan.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +53,17 @@ bool g_fail_first_sc_create = false;
 VkSwapchainCreateInfoKHR g_last_sc_ci{};
 std::vector<VkSwapchainCreateInfoKHR> g_all_sc_cis;
 uint64_t g_next_sc_handle = 100;
+uint64_t g_next_vk_handle = 2000;
+VkExtent2D g_mock_current_extent = {1280, 720};
+VkResult g_mock_acquire_result = VK_SUCCESS;
+int g_created_images = 0;
+int g_destroyed_images = 0;
+int g_created_views = 0;
+int g_destroyed_views = 0;
+int g_alloc_mem = 0;
+int g_free_mem = 0;
+VkImageViewUsageCreateInfo g_last_view_usage{};
+bool g_saw_view_usage = false;
 
 VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateInstance(
         const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance* pInstance) {
@@ -104,13 +117,69 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     std::memset(pCaps, 0, sizeof(*pCaps));
     pCaps->minImageCount = 2;
     pCaps->maxImageCount = 0; // unlimited (like Gamescope / Xwayland)
-    pCaps->currentExtent = {1280, 720};
+    pCaps->currentExtent = g_mock_current_extent;
     pCaps->minImageExtent = {1, 1};
     pCaps->maxImageExtent = {3840, 2160};
     pCaps->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                                | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkAcquireNextImageKHR(
+        VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t* pImageIndex) {
+    if (pImageIndex) *pImageIndex = 0;
+    return g_mock_acquire_result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateImage(
+        VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* pImage) {
+    g_created_images++;
+    *pImage = reinterpret_cast<VkImage>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) {
+    g_destroyed_images++;
+}
+
+VKAPI_ATTR void VKAPI_CALL mock_vkGetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* pReq) {
+    pReq->size = 4096;
+    pReq->alignment = 256;
+    pReq->memoryTypeBits = 0x3;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkAllocateMemory(
+        VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* pMem) {
+    g_alloc_mem++;
+    *pMem = reinterpret_cast<VkDeviceMemory>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL mock_vkFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+    g_free_mem++;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindImageMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateImageView(
+        VkDevice, const VkImageViewCreateInfo* pCI, const VkAllocationCallbacks*, VkImageView* pView) {
+    g_created_views++;
+    g_saw_view_usage = false;
+    for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pCI ? pCI->pNext : nullptr); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+            g_last_view_usage = *reinterpret_cast<const VkImageViewUsageCreateInfo*>(p);
+            g_saw_view_usage = true;
+        }
+    }
+    *pView = reinterpret_cast<VkImageView>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyImageView(VkDevice, VkImageView, const VkAllocationCallbacks*) {
+    g_destroyed_views++;
 }
 
 VKAPI_ATTR void VKAPI_CALL mock_vkGetDeviceQueue(
@@ -202,8 +271,26 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL strict_next_gdpa(VkDevice device, const
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroySwapchainKHR);
     if (std::strcmp(name, "vkGetSwapchainImagesKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetSwapchainImagesKHR);
+    if (std::strcmp(name, "vkAcquireNextImageKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkAcquireNextImageKHR);
     if (std::strcmp(name, "vkQueuePresentKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkQueuePresentKHR);
+    if (std::strcmp(name, "vkCreateImage") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateImage);
+    if (std::strcmp(name, "vkDestroyImage") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyImage);
+    if (std::strcmp(name, "vkGetImageMemoryRequirements") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetImageMemoryRequirements);
+    if (std::strcmp(name, "vkAllocateMemory") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkAllocateMemory);
+    if (std::strcmp(name, "vkFreeMemory") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkFreeMemory);
+    if (std::strcmp(name, "vkBindImageMemory") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkBindImageMemory);
+    if (std::strcmp(name, "vkCreateImageView") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateImageView);
+    if (std::strcmp(name, "vkDestroyImageView") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyImageView);
     return nullptr;
 }
 
@@ -322,6 +409,8 @@ int main(int argc, char** argv) {
 
     auto fnGetQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(dev_sc, "vkGetDeviceQueue"));
     auto fnCreateSC = reinterpret_cast<PFN_vkCreateSwapchainKHR>(gdpa(dev_sc, "vkCreateSwapchainKHR"));
+    auto fnGetSCImgs = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(gdpa(dev_sc, "vkGetSwapchainImagesKHR"));
+    auto fnAcquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(gdpa(dev_sc, "vkAcquireNextImageKHR"));
     auto fnDestroySC = reinterpret_cast<PFN_vkDestroySwapchainKHR>(gdpa(dev_sc, "vkDestroySwapchainKHR"));
     auto fnPresent = reinterpret_cast<PFN_vkQueuePresentKHR>(gdpa(dev_sc, "vkQueuePresentKHR"));
     auto fnDestroyDev = reinterpret_cast<PFN_vkDestroyDevice>(gdpa(dev_sc, "vkDestroyDevice"));
@@ -345,6 +434,7 @@ int main(int argc, char** argv) {
     sc_ci.minImageCount = 3;
     sc_ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
     sc_ci.imageExtent = {1280, 720};
+    sc_ci.imageArrayLayers = 1;
     sc_ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sc_ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
 
@@ -409,6 +499,117 @@ int main(int argc, char** argv) {
     assert(g_all_sc_cis[0].oldSwapchain == sc2);
     assert(g_all_sc_cis[1].oldSwapchain == VK_NULL_HANDLE);
 
+    // 10. VK_EXT_swapchain_maintenance1 present fence: live recreate MUST return VK_SUBOPTIMAL_KHR
+    //     (not VK_ERROR_OUT_OF_DATE_KHR) when QueuePresentKHR succeeded so caller waits on the fence.
+    write_cfg(cfg_path, false, false);
+    VkSwapchainKHR sc_pf = VK_NULL_HANDLE;
+    assert(fnCreateSC(dev_sc, &sc_ci, nullptr, &sc_pf) == VK_SUCCESS);
+    // Toggle FG ON via atomic rename (same second, new inode & different size!)
+    {
+        std::string tmp_cfg = cfg_path + ".new";
+        write_cfg(tmp_cfg, true, false);
+        assert(std::rename(tmp_cfg.c_str(), cfg_path.c_str()) == 0);
+    }
+    VkFence dummy_fence = reinterpret_cast<VkFence>(0x5555);
+    VkSwapchainPresentFenceInfoEXT pf_info{};
+    pf_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+    pf_info.swapchainCount = 1;
+    pf_info.pFences = &dummy_fence;
+    VkPresentInfoKHR pi_pf{};
+    pi_pf.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi_pf.pNext = &pf_info;
+    pi_pf.swapchainCount = 1;
+    pi_pf.pSwapchains = &sc_pf;
+    pi_pf.pImageIndices = &img_idx;
+    assert(fnPresent(q_gfx, &pi_pf) == VK_SUBOPTIMAL_KHR);
+    fnDestroySC(dev_sc, sc_pf, nullptr);
+
+    // 11. Stereo (imageArrayLayers > 1) and PROTECTED swapchains MUST pass through unmodified
+    write_cfg(cfg_path, true, true);
+    VkSwapchainCreateInfoKHR sc_stereo = sc_ci;
+    sc_stereo.imageArrayLayers = 2;
+    VkSwapchainKHR sc4 = VK_NULL_HANDLE;
+    assert(fnCreateSC(dev_sc, &sc_stereo, nullptr, &sc4) == VK_SUCCESS);
+    assert(g_last_sc_ci.minImageCount == 3);
+    assert(g_last_sc_ci.imageExtent.width == 1280 && g_last_sc_ci.imageExtent.height == 720);
+    fnDestroySC(dev_sc, sc4, nullptr);
+
+    VkSwapchainCreateInfoKHR sc_prot = sc_ci;
+    sc_prot.flags = VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR;
+    VkSwapchainKHR sc5 = VK_NULL_HANDLE;
+    assert(fnCreateSC(dev_sc, &sc_prot, nullptr, &sc5) == VK_SUCCESS);
+    assert(g_last_sc_ci.minImageCount == 3);
+    assert(g_last_sc_ci.imageExtent.width == 1280 && g_last_sc_ci.imageExtent.height == 720);
+    fnDestroySC(dev_sc, sc5, nullptr);
+
+    // 12. Virtual SR swapchain (mutable format + Wayland 0xFFFFFFFF resize guard + clean teardown):
+    write_cfg(cfg_path, false, true);
+    g_created_images = g_destroyed_images = g_created_views = g_destroyed_views = g_alloc_mem = g_free_mem = 0;
+    g_saw_view_usage = false;
+    VkSwapchainCreateInfoKHR sc_sr_ci = sc_ci;
+    sc_sr_ci.flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+    sc_sr_ci.imageFormat = VK_FORMAT_B8G8R8A8_SRGB;
+    VkSwapchainKHR sc_sr = VK_NULL_HANDLE;
+    assert(fnCreateSC(dev_sc, &sc_sr_ci, nullptr, &sc_sr) == VK_SUCCESS);
+    assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+    assert(g_created_images == 3 && g_created_views == 3 && g_alloc_mem == 3);
+    assert(g_saw_view_usage && g_last_view_usage.usage == VK_IMAGE_USAGE_SAMPLED_BIT);
+
+    // GetSwapchainImagesKHR returns virtual LR handles (>= 2000), not real HR handles (1000..1002)
+    uint32_t sc_cnt = 0;
+    assert(fnGetSCImgs(dev_sc, sc_sr, &sc_cnt, nullptr) == VK_SUCCESS && sc_cnt == 3);
+    std::vector<VkImage> lr_handles(sc_cnt);
+    assert(fnGetSCImgs(dev_sc, sc_sr, &sc_cnt, lr_handles.data()) == VK_SUCCESS);
+    assert(reinterpret_cast<uintptr_t>(lr_handles[0]) >= 2000u);
+
+    // AcquireNextImageKHR: suppresses synthetic Gamescope X11 SUBOPTIMAL when currentExtent == lr_extent (1280x720)
+    g_mock_acquire_result = VK_SUBOPTIMAL_KHR;
+    g_mock_current_extent = {1280, 720};
+    uint32_t aq_idx = 0;
+    assert(fnAcquire(dev_sc, sc_sr, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &aq_idx) == VK_SUCCESS);
+
+    // AcquireNextImageKHR: MUST NOT mask Wayland dynamic extent (0xFFFFFFFF, 0xFFFFFFFF) SUBOPTIMAL!
+    g_mock_current_extent = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    assert(fnAcquire(dev_sc, sc_sr, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &aq_idx) == VK_SUBOPTIMAL_KHR);
+    g_mock_acquire_result = VK_SUCCESS;
+    g_mock_current_extent = {1280, 720};
+
+    // Destroying virtual SR swapchain must synchronously free all virtual LR images/views/memory
+    fnDestroySC(dev_sc, sc_sr, nullptr);
+    assert(g_destroyed_images == 3 && g_destroyed_views == 3 && g_free_mem == 3);
+
+    // 13. Config parser hardening: NaN/inf sharpness, ';' comments in app profile, same-second inode change
+    {
+        std::ofstream f(cfg_path);
+        f << "[global]\n"
+          << "upscale_sharpness = NaN\n"
+          << "[app:mygame.exe] ; inline comment\n"
+          << "enabled = 1\n";
+    }
+    {
+        allyfg::Config c = allyfg::load_config({"mygame.exe"});
+        assert(std::isfinite(c.upscale_sharpness));
+        assert(c.upscale_sharpness > 0.34f && c.upscale_sharpness < 0.36f);
+        assert(c.enabled == true);
+        assert(allyfg::has_explicit_app_profile({"mygame.exe"}));
+        assert(!allyfg::has_explicit_app_profile({"other.exe"}));
+
+        allyfg::ConfigWatcher cw({"mygame.exe"});
+        assert(cw.get().enabled == true);
+        std::string tmp2 = cfg_path + ".atomic";
+        {
+            std::ofstream f(tmp2);
+            f << "[global]\n"
+              << "upscale_sharpness = inf\n"
+              << "[app:mygame.exe]\n"
+              << "enabled = 0\n";
+        }
+        assert(std::rename(tmp2.c_str(), cfg_path.c_str()) == 0);
+        assert(cw.poll_reload() == true);
+        assert(cw.get().enabled == false);
+        assert(std::isfinite(cw.get().upscale_sharpness));
+    }
+
     fnDestroySC(dev_sc, sc1, nullptr);
     fnDestroySC(dev_sc, sc2, nullptr);
     fnDestroySC(dev_sc, sc3, nullptr);
@@ -421,6 +622,6 @@ int main(int argc, char** argv) {
 
     dlclose(dl);
     unlink(cfg_path.c_str());
-    std::printf("PASS: all 9 Vulkan layer spec & coexistence tests succeeded!\n");
+    std::printf("PASS: all 13 Vulkan layer spec, WSI, config & coexistence tests succeeded!\n");
     return 0;
 }

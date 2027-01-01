@@ -1,10 +1,11 @@
 {
-  "file_format_version": "1.1.0",
+  "file_format_version": "1.2.1",
   "layer": {
     "name": "VK_LAYER_ALLYFG_frame_generation",
-    "description": "Ally FrameGen AMD XDNA 2 NPU frame generation layer",
+    "description": "XDNA Omni AMD XDNA 2 NPU upscaling and frame generation layer",
     "implementation_version": "1",
     "library_path": "../../../lib/libally_fg_vk.so",
+    "library_arch": "64",
     "type": "GLOBAL",
     "api_version": "1.4.304",
     "disable_environment": {

@@ -94,8 +94,10 @@ jobs:
           g++ -O2 -Wall -Wextra -std=c++17 -Ithird_party/include tests/test_vk_layer.cpp -o build/test_vk_layer -ldl
           ./build/test_vk_layer plugin/bin/libally_fg_vk.so
 
-      - name: Check plugin/dist/index.js parses
-        run: node --check plugin/dist/index.js
+      - name: Check plugin/dist/index.js and shell scripts parse
+        run: |
+          node --check plugin/dist/index.js
+          bash -n tools/enable-steamos-npu.sh plugin/install.sh
 
       - name: Build Decky plugin ZIP
         run: python3 tools/build_zip.py
