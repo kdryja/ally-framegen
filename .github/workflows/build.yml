@@ -146,7 +146,7 @@ jobs:
             echo "- use **Install Plugin from URL** with \`$url\`, or"
             echo "- download \`ally-framegen.zip\` below and use **Install Plugin from ZIP File**."
             echo
-            echo "On first launch, open **XDNA Omni** in the Quick Access Menu and tap **Install NPU Runtime** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime). All three MIT-licensed NPU models (**XDNA-Omni v1**, **XDNA-TSR-1.5x v2**, and **XDNA-VFI v1**) are bundled directly in the plugin ZIP."
+            echo "On first launch, open **XDNA Omni** in the Quick Access Menu and tap **Install NPU Runtime** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime). All three MIT-licensed NPU models (**XDNA-Omni v2**, **XDNA-TSR-1.5x v2**, and **XDNA-VFI v1**) are bundled directly in the plugin ZIP."
             echo
             echo "## Changes"
             echo

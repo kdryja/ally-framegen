@@ -58,7 +58,12 @@ VkExtent2D g_mock_current_extent = {1280, 720};
 VkResult g_mock_acquire_result = VK_SUCCESS;
 VkResult g_mock_present_result = VK_SUCCESS;
 int g_present_calls = 0;
+int g_queue_wait_idle_calls = 0;
+int g_destroyed_sems = 0;
 int g_destroy_surface_calls = 0;
+FakeDispatchable g_cmd_bufs[128];
+size_t g_cmd_buf_cursor = 0;
+std::vector<uint8_t> g_mock_map_buf(64 * 1024 * 1024, 0);
 int g_created_images = 0;
 int g_destroyed_images = 0;
 int g_created_views = 0;
@@ -233,6 +238,106 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkDeviceWaitIdle(VkDevice) {
     return VK_SUCCESS;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueueWaitIdle(VkQueue) {
+    g_queue_wait_idle_calls++;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateBuffer(
+        VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* pBuf) {
+    *pBuf = reinterpret_cast<VkBuffer>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkGetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements* pReq) {
+    pReq->size = 4096;
+    pReq->alignment = 256;
+    pReq->memoryTypeBits = 0x3;
+}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkMapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** ppData) {
+    *ppData = g_mock_map_buf.data();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkUnmapMemory(VkDevice, VkDeviceMemory) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateSampler(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* pOut) {
+    *pOut = reinterpret_cast<VkSampler>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateDescriptorSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* pOut) {
+    *pOut = reinterpret_cast<VkDescriptorSetLayout>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyDescriptorSetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* pOut) {
+    *pOut = reinterpret_cast<VkDescriptorPool>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyDescriptorPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkAllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo* pAI, VkDescriptorSet* pOut) {
+    for (uint32_t i = 0; i < pAI->descriptorSetCount; ++i) pOut[i] = reinterpret_cast<VkDescriptorSet>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkUpdateDescriptorSets(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const VkCopyDescriptorSet*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreatePipelineLayout(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout* pOut) {
+    *pOut = reinterpret_cast<VkPipelineLayout>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyPipelineLayout(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateShaderModule(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* pOut) {
+    *pOut = reinterpret_cast<VkShaderModule>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyShaderModule(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateComputePipelines(VkDevice, VkPipelineCache, uint32_t n, const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pOut) {
+    for (uint32_t i = 0; i < n; ++i) pOut[i] = reinterpret_cast<VkPipeline>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyPipeline(VkDevice, VkPipeline, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pOut) {
+    *pOut = reinterpret_cast<VkCommandPool>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo* pAI, VkCommandBuffer* pOut) {
+    for (uint32_t i = 0; i < pAI->commandBufferCount; ++i) {
+        size_t idx = (g_cmd_buf_cursor++) % 128;
+        g_cmd_bufs[idx] = {&g_dispatch_token_dev1, static_cast<int>(idx)};
+        pOut[i] = reinterpret_cast<VkCommandBuffer>(&g_cmd_bufs[idx]);
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkEndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdBlitImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdCopyImageToBuffer(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdCopyBufferToImage(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t, const VkBufferImageCopy*) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*) {}
+VKAPI_ATTR void VKAPI_CALL mock_vkCmdDispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore* pOut) {
+    *pOut = reinterpret_cast<VkSemaphore>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*) {
+    g_destroyed_sems++;
+}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* pOut) {
+    *pOut = reinterpret_cast<VkFence>(g_next_vk_handle++);
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mock_vkDestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkResetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
+
 // Strict downstream GIPA simulating lsfg-vk 2.x & openfg:
 // MUST return nullptr for non-global commands when instance == VK_NULL_HANDLE!
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL strict_next_gipa(VkInstance instance, const char* name) {
@@ -301,6 +406,90 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL strict_next_gdpa(VkDevice device, const
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateImageView);
     if (std::strcmp(name, "vkDestroyImageView") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyImageView);
+    if (std::strcmp(name, "vkQueueWaitIdle") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkQueueWaitIdle);
+    if (std::strcmp(name, "vkQueueSubmit") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkQueueSubmit);
+    if (std::strcmp(name, "vkCreateBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateBuffer);
+    if (std::strcmp(name, "vkDestroyBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyBuffer);
+    if (std::strcmp(name, "vkGetBufferMemoryRequirements") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetBufferMemoryRequirements);
+    if (std::strcmp(name, "vkBindBufferMemory") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkBindBufferMemory);
+    if (std::strcmp(name, "vkMapMemory") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkMapMemory);
+    if (std::strcmp(name, "vkUnmapMemory") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkUnmapMemory);
+    if (std::strcmp(name, "vkCreateSampler") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateSampler);
+    if (std::strcmp(name, "vkDestroySampler") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroySampler);
+    if (std::strcmp(name, "vkCreateDescriptorSetLayout") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateDescriptorSetLayout);
+    if (std::strcmp(name, "vkDestroyDescriptorSetLayout") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyDescriptorSetLayout);
+    if (std::strcmp(name, "vkCreateDescriptorPool") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateDescriptorPool);
+    if (std::strcmp(name, "vkDestroyDescriptorPool") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyDescriptorPool);
+    if (std::strcmp(name, "vkAllocateDescriptorSets") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkAllocateDescriptorSets);
+    if (std::strcmp(name, "vkUpdateDescriptorSets") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkUpdateDescriptorSets);
+    if (std::strcmp(name, "vkCreatePipelineLayout") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreatePipelineLayout);
+    if (std::strcmp(name, "vkDestroyPipelineLayout") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyPipelineLayout);
+    if (std::strcmp(name, "vkCreateShaderModule") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateShaderModule);
+    if (std::strcmp(name, "vkDestroyShaderModule") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyShaderModule);
+    if (std::strcmp(name, "vkCreateComputePipelines") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateComputePipelines);
+    if (std::strcmp(name, "vkDestroyPipeline") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyPipeline);
+    if (std::strcmp(name, "vkCreateCommandPool") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateCommandPool);
+    if (std::strcmp(name, "vkDestroyCommandPool") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyCommandPool);
+    if (std::strcmp(name, "vkAllocateCommandBuffers") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkAllocateCommandBuffers);
+    if (std::strcmp(name, "vkResetCommandBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkResetCommandBuffer);
+    if (std::strcmp(name, "vkBeginCommandBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkBeginCommandBuffer);
+    if (std::strcmp(name, "vkEndCommandBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkEndCommandBuffer);
+    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdPipelineBarrier);
+    if (std::strcmp(name, "vkCmdBlitImage") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdBlitImage);
+    if (std::strcmp(name, "vkCmdCopyImageToBuffer") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdCopyImageToBuffer);
+    if (std::strcmp(name, "vkCmdCopyBufferToImage") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdCopyBufferToImage);
+    if (std::strcmp(name, "vkCmdBindPipeline") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdBindPipeline);
+    if (std::strcmp(name, "vkCmdBindDescriptorSets") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdBindDescriptorSets);
+    if (std::strcmp(name, "vkCmdPushConstants") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdPushConstants);
+    if (std::strcmp(name, "vkCmdDispatch") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCmdDispatch);
+    if (std::strcmp(name, "vkCreateSemaphore") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateSemaphore);
+    if (std::strcmp(name, "vkDestroySemaphore") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroySemaphore);
+    if (std::strcmp(name, "vkCreateFence") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateFence);
+    if (std::strcmp(name, "vkDestroyFence") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyFence);
+    if (std::strcmp(name, "vkWaitForFences") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkWaitForFences);
+    if (std::strcmp(name, "vkResetFences") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkResetFences);
     return nullptr;
 }
 
@@ -655,6 +844,71 @@ int main(int argc, char** argv) {
         fnDestroySC(dev_sc, sc_reused, nullptr);
     }
 
+    // 12c. Gamescope WSI Virtual SR synthetic VK_ERROR_OUT_OF_DATE_KHR suppression regression test:
+    //      Gamescope XWayland WSI presents our 1920x1080 HR swapchain cleanly and then synthetically
+    //      returns VK_ERROR_OUT_OF_DATE_KHR because cachedWindowRect (1280x720) != swapchain.extent (1920x1080).
+    {
+        write_cfg(cfg_path, false, true);
+        VkSwapchainCreateInfoKHR sc_gs_ci = sc_sr_ci;
+        sc_gs_ci.surface = reinterpret_cast<VkSurfaceKHR>(1);
+        VkSwapchainKHR sc_gs = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_gs_ci, nullptr, &sc_gs) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+
+        uint32_t gs_idx = 0;
+        VkResult gs_res = VK_SUCCESS;
+        VkPresentInfoKHR pi_gs{};
+        pi_gs.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi_gs.swapchainCount = 1;
+        pi_gs.pSwapchains = &sc_gs;
+        pi_gs.pImageIndices = &gs_idx;
+        pi_gs.pResults = &gs_res;
+
+        // Synthetic Gamescope OUT_OF_DATE when currentExtent == lr_extent (1280x720):
+        // MUST return VK_SUCCESS without calling QueueWaitIdle or recreating semaphores!
+        g_mock_current_extent = {1280, 720};
+        g_mock_present_result = VK_ERROR_OUT_OF_DATE_KHR;
+        int qwi_before = g_queue_wait_idle_calls;
+        int sem_before = g_destroyed_sems;
+        assert(fnPresent(q_gfx, &pi_gs) == VK_SUCCESS);
+        assert(gs_res == VK_SUCCESS);
+        assert(g_queue_wait_idle_calls == qwi_before);
+        assert(g_destroyed_sems == sem_before);
+
+        // Live toggle OFF with VK_EXT_swapchain_maintenance1 present fence while Gamescope returns synthetic OUT_OF_DATE:
+        // MUST return VK_SUBOPTIMAL_KHR so caller still waits on the signaled present fence before recreating.
+        sleep(1);
+        write_cfg(cfg_path, false, false);
+        VkFence pfence = reinterpret_cast<VkFence>(9999);
+        VkSwapchainPresentFenceInfoEXT pf_info{};
+        pf_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+        pf_info.swapchainCount = 1;
+        pf_info.pFences = &pfence;
+        pi_gs.pNext = &pf_info;
+        assert(fnPresent(q_gfx, &pi_gs) == VK_SUBOPTIMAL_KHR);
+        assert(gs_res == VK_SUBOPTIMAL_KHR);
+        pi_gs.pNext = nullptr;
+
+        // Genuine X11 resize (currentExtent changed to 1920x1080 != lr_extent 1280x720): MUST pass OUT_OF_DATE through!
+        g_mock_current_extent = {1920, 1080};
+        assert(fnPresent(q_gfx, &pi_gs) == VK_ERROR_OUT_OF_DATE_KHR);
+
+        // Wayland dynamic extent (0xFFFFFFFF, 0xFFFFFFFF): MUST NOT mask OUT_OF_DATE!
+        g_mock_current_extent = {0xFFFFFFFFu, 0xFFFFFFFFu};
+        assert(fnPresent(q_gfx, &pi_gs) == VK_ERROR_OUT_OF_DATE_KHR);
+
+        // Genuine fatal errors (DEVICE_LOST / SURFACE_LOST_KHR): MUST NEVER be masked!
+        g_mock_current_extent = {1280, 720};
+        g_mock_present_result = VK_ERROR_SURFACE_LOST_KHR;
+        assert(fnPresent(q_gfx, &pi_gs) == VK_ERROR_SURFACE_LOST_KHR);
+        g_mock_present_result = VK_ERROR_DEVICE_LOST;
+        assert(fnPresent(q_gfx, &pi_gs) == VK_ERROR_DEVICE_LOST);
+
+        g_mock_present_result = VK_SUCCESS;
+        g_mock_current_extent = {1280, 720};
+        fnDestroySC(dev_sc, sc_gs, nullptr);
+    }
+
     // 13. Config parser hardening: NaN/inf sharpness, locale-independent ASCII float parsing,
     //     ';' comments in app profile, same-second inode change
     {
@@ -709,6 +963,6 @@ int main(int argc, char** argv) {
 
     dlclose(dl);
     unlink(cfg_path.c_str());
-    std::printf("PASS: all 16 Vulkan layer spec, WSI, per-surface SR, locale-config & coexistence tests succeeded!\n");
+    std::printf("PASS: all 17 Vulkan layer spec, WSI, Gamescope-SR, per-surface SR, locale-config & coexistence tests succeeded!\n");
     return 0;
 }

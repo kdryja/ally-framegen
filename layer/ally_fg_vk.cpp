@@ -1236,9 +1236,36 @@ struct SwapchainState {
         }
     }
 
+    bool is_synthetic_virtual_sr_mismatch(VkResult r) const {
+        if (!virtual_sr || (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR)) {
+            return false;
+        }
+        // Gamescope WSI (XWayland / Steam Game Mode) presents our oversized HR swapchain
+        // image cleanly via Wayland (consuming pWaitSemaphores and signaling present fences)
+        // and then synthetically returns VK_ERROR_OUT_OF_DATE_KHR at the end of QueuePresentKHR
+        // whenever cachedWindowRect.extent != swapchain.extent (without retiring the swapchain).
+        // Suppress ONLY when the surface reports a concrete currentExtent still matching our
+        // original lr_extent (never masking genuine resizes or 0xFFFFFFFF Wayland dynamic extents).
+        // Genuine retired swapchains still return VK_ERROR_OUT_OF_DATE_KHR from AcquireNextImage.
+        if (dev && dev->inst && dev->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR && surface != VK_NULL_HANDLE) {
+            VkSurfaceCapabilitiesKHR caps{};
+            if (dev->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(dev->physdev, surface, &caps) == VK_SUCCESS) {
+                bool is_wl_dyn = (caps.currentExtent.width == 0xFFFFFFFFu && caps.currentExtent.height == 0xFFFFFFFFu);
+                bool same_lr   = (caps.currentExtent.width == lr_extent.width && caps.currentExtent.height == lr_extent.height);
+                if (!is_wl_dyn && same_lr) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     VkResult filter_wsi_result(VkResult r, bool force_recreate, const void* orig_pnext = nullptr) {
-        // Never overwrite or mask any negative WSI error (DEVICE_LOST, OUT_OF_DATE_KHR, SURFACE_LOST_KHR, etc.):
-        // OUT_OF_DATE means WSI rejected the present and did NOT consume pWaitSemaphores or signal present fences.
+        if (is_synthetic_virtual_sr_mismatch(r)) {
+            r = VK_SUCCESS;
+        }
+        // Never overwrite or mask any genuine negative WSI error (DEVICE_LOST, real OUT_OF_DATE_KHR, SURFACE_LOST_KHR, etc.):
+        // genuine OUT_OF_DATE means WSI rejected the present and did NOT consume pWaitSemaphores or signal present fences.
         if (r < 0) return r;
         const bool has_pf = has_present_fence_pnext(orig_pnext);
         if (force_recreate) {
@@ -1249,21 +1276,6 @@ struct SwapchainState {
                 return VK_SUBOPTIMAL_KHR;
             }
             return VK_ERROR_OUT_OF_DATE_KHR;
-        }
-        if (!virtual_sr || r != VK_SUBOPTIMAL_KHR) return r;
-        // Gamescope / XWayland X11 WSI synthetically reports VK_SUBOPTIMAL_KHR whenever
-        // x11_window_rect != swapchain_extent after presenting our oversized HR buffer.
-        // Only suppress when currentExtent is a concrete extent matching lr_extent
-        // (never mask 0xFFFFFFFF Wayland dynamic extents, which indicate real resizes!).
-        if (dev && dev->inst && dev->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR && surface != VK_NULL_HANDLE) {
-            VkSurfaceCapabilitiesKHR caps{};
-            if (dev->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(dev->physdev, surface, &caps) == VK_SUCCESS) {
-                bool is_wl_dyn = (caps.currentExtent.width == 0xFFFFFFFFu && caps.currentExtent.height == 0xFFFFFFFFu);
-                bool same_lr   = (caps.currentExtent.width == lr_extent.width && caps.currentExtent.height == lr_extent.height);
-                if (!is_wl_dyn && same_lr) {
-                    return VK_SUCCESS;
-                }
-            }
         }
         return r;
     }
@@ -1821,8 +1833,9 @@ struct SwapchainState {
         };
         auto passthrough_orig = [&](bool force_recreate) -> VkResult {
             VkResult raw = d.QueuePresentKHR(queue, orig_info);
-            if (raw >= 0) mark_wait_consumed();
-            return filter_wsi_result(raw, force_recreate, orig_info->pNext);
+            VkResult norm = is_synthetic_virtual_sr_mismatch(raw) ? VK_SUCCESS : raw;
+            if (norm >= 0) mark_wait_consumed();
+            return filter_wsi_result(norm, force_recreate, orig_info->pNext);
         };
         if (!usable || ((virtual_sr || sc_fg_ready) && image_idx >= sc_images.size())) {
             if (virtual_sr) {
@@ -2287,11 +2300,12 @@ struct SwapchainState {
             pi.pSwapchains = &swapchain;
             pi.pImageIndices = &image_idx;
             VkResult raw_pr = d.QueuePresentKHR(queue, &pi);
-            if (raw_pr < 0 && raw_pr != VK_ERROR_DEVICE_LOST) {
+            VkResult norm_pr = is_synthetic_virtual_sr_mismatch(raw_pr) ? VK_SUCCESS : raw_pr;
+            if (norm_pr < 0 && norm_pr != VK_ERROR_DEVICE_LOST) {
                 d.QueueWaitIdle(queue);
                 if (!recreate_semaphore(d, sr_sem_present[sr_psem_slot])) usable = false;
             }
-            VkResult pr = filter_wsi_result(raw_pr, need_recreate, orig_info->pNext);
+            VkResult pr = filter_wsi_result(norm_pr, need_recreate, orig_info->pNext);
             if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
                 fps_out_cnt++;
             }
@@ -3101,11 +3115,12 @@ struct SwapchainState {
         final_pi.pSwapchains = &swapchain;
         final_pi.pImageIndices = &image_idx;
         VkResult raw_final = d.QueuePresentKHR(queue, &final_pi);
-        if (raw_final < 0 && raw_final != VK_ERROR_DEVICE_LOST && real_psem_slot < sem_present.size()) {
+        VkResult norm_final = is_synthetic_virtual_sr_mismatch(raw_final) ? VK_SUCCESS : raw_final;
+        if (norm_final < 0 && norm_final != VK_ERROR_DEVICE_LOST && real_psem_slot < sem_present.size()) {
             d.QueueWaitIdle(queue);
             if (!recreate_semaphore(d, sem_present[real_psem_slot])) usable = false;
         }
-        VkResult final_res = filter_wsi_result(raw_final, need_recreate, orig_info->pNext);
+        VkResult final_res = filter_wsi_result(norm_final, need_recreate, orig_info->pNext);
         if (final_res == VK_SUCCESS || final_res == VK_SUBOPTIMAL_KHR) {
             fps_out_cnt++;
         }
