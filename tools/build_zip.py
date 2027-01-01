@@ -28,7 +28,6 @@ FILES = [
     ("install.sh", 0o755),
     ("bin/ally-fg-npud", 0o755),
     ("bin/libally_fg_vk.so", 0o755),
-    ("bin/patch_xclbin.py", 0o755),
     ("bin/VkLayer_ALLYFG_frame_generation.json", 0o644),
 ]
 

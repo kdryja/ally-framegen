@@ -47,7 +47,7 @@ zip: all
 	$(PYTHON) tools/build_zip.py
 
 test:
-	$(PYTHON) -m py_compile plugin/main.py plugin/bin/patch_xclbin.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
+	$(PYTHON) -m py_compile plugin/main.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
 	$(PYTHON) -m unittest discover -s tests -v
 
 clean:

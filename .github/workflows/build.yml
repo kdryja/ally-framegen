@@ -80,7 +80,7 @@ jobs:
           }
 
       - name: Check Python sources compile
-        run: python3 -m py_compile plugin/main.py plugin/bin/patch_xclbin.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
+        run: python3 -m py_compile plugin/main.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
 
       - name: Run backend unit tests
         run: python3 -m unittest discover -s tests -v

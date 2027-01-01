@@ -1,17 +1,13 @@
-"""Unit tests for Ally FrameGen Decky backend and Windows->Linux xclbin patcher."""
+"""Unit tests for XDNA Omni Decky backend."""
 import asyncio
-import io
 import os
-import struct
 import sys
-import tarfile
 import tempfile
 import types
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "plugin"))
-sys.path.insert(0, os.path.join(ROOT, "plugin", "bin"))
 
 # Provide a minimal stub `decky` module when running outside Decky Loader.
 if "decky" not in sys.modules:
@@ -26,12 +22,6 @@ if "decky" not in sys.modules:
     sys.modules["decky"] = decky_stub
 
 import main as plugin_main  # noqa: E402
-import patch_xclbin  # noqa: E402
-
-
-def _pb_bytes(field_no: int, payload: bytes) -> bytes:
-    tag = (field_no << 3) | 2
-    return patch_xclbin.encode_varint(tag) + patch_xclbin.encode_varint(len(payload)) + payload
 
 
 class TestConfigBackend(unittest.TestCase):
@@ -112,48 +102,6 @@ class TestConfigBackend(unittest.TestCase):
             raw = f.read()
         self.assertIn("split_screen = 0", raw)
         self.assertNotIn("[app:427410]", raw)
-
-
-class TestPatchXclbin(unittest.TestCase):
-    def _build_fake_onnx(self, extra_nul: bool) -> bytes:
-        # Synthetic axlf header: "xclbin2\0", m_header.m_length at offset 304.
-        m_len = 384
-        xclbin = bytearray(m_len)
-        xclbin[0:8] = b"xclbin2\x00"
-        struct.pack_into("<Q", xclbin, 304, m_len)
-        if extra_nul:
-            xclbin.append(0)
-        xmodel = _pb_bytes(1, bytes(xclbin))
-
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
-            ti = tarfile.TarInfo(name="compiled.AMD_AIE2P_4x8.xmodel")
-            ti.size = len(xmodel)
-            tf.addfile(ti, io.BytesIO(xmodel))
-        tar_bytes = tar_buf.getvalue()
-        # Pad tar beyond 4096 bytes to match real EPContext attribute size guard.
-        if len(tar_bytes) < 5120:
-            tar_bytes += b"\x00" * (5120 - len(tar_bytes))
-
-        attr = _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, tar_bytes)
-        node = _pb_bytes(4, b"EPContext") + _pb_bytes(5, attr)
-        graph = _pb_bytes(1, node)
-        return _pb_bytes(7, graph)
-
-    def test_strips_single_trailing_nul_and_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as td:
-            src = os.path.join(td, "in.onnx")
-            dst = os.path.join(td, "out.onnx")
-            dst2 = os.path.join(td, "out2.onnx")
-
-            with open(src, "wb") as f:
-                f.write(self._build_fake_onnx(extra_nul=True))
-
-            self.assertTrue(patch_xclbin.patch_onnx(src, dst))
-            # Second pass must be a no-op.
-            self.assertFalse(patch_xclbin.patch_onnx(dst, dst2))
-            with open(dst, "rb") as f1, open(dst2, "rb") as f2:
-                self.assertEqual(f1.read(), f2.read())
 
 
 class TestDistroPortability(unittest.TestCase):

@@ -13,7 +13,7 @@ install -o root -g root -m 644 "$SRC/plugin.json" "$SRC/package.json" "$SRC/main
 [ -f "$SRC/LICENSE" ] && install -o root -g root -m 644 "$SRC/LICENSE" "$DST/"
 [ -f "$SRC/README.md" ] && install -o root -g root -m 644 "$SRC/README.md" "$DST/"
 install -o root -g root -m 644 "$SRC/dist/index.js" "$DST/dist/"
-install -o root -g root -m 755 "$SRC/bin/ally-fg-npud" "$SRC/bin/libally_fg_vk.so" "$SRC/bin/patch_xclbin.py" "$DST/bin/"
+install -o root -g root -m 755 "$SRC/bin/ally-fg-npud" "$SRC/bin/libally_fg_vk.so" "$DST/bin/"
 install -o root -g root -m 644 "$SRC/bin/VkLayer_ALLYFG_frame_generation.json" "$DST/bin/"
 if [ -d "$SRC/models" ]; then
     install -d -o root -g root -m 755 "$DST/models"
