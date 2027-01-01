@@ -42,8 +42,10 @@ jobs:
           curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
             | tar -xz --strip-components=1 -C /tmp/ort
 
-      - name: Compile DualPyr SPIR-V compute shaders
-        run: python3 tools/gen_spv_header.py shaders/dualpyr_4tap.comp layer/dualpyr_4tap_spv.hpp
+      - name: Compile SPIR-V compute shaders
+        run: |
+          python3 tools/gen_spv_header.py shaders/dualpyr_4tap.comp layer/dualpyr_4tap_spv.hpp
+          python3 tools/gen_spv_header.py shaders/sr_upscale.comp layer/sr_upscale_spv.hpp kSrUpscale
 
       - name: Build Vulkan implicit layer and NPU daemon
         run: make all ORT_DIR=/tmp/ort
@@ -133,7 +135,7 @@ jobs:
             echo "- use **Install Plugin from URL** with \`$url\`, or"
             echo "- download \`ally-framegen.zip\` below and use **Install Plugin from ZIP File**."
             echo
-            echo "On first launch, open **Ally FrameGen** in the Quick Access Menu and tap **Install NPU Runtime & Models** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime; **XDNA-VFI v1** is bundled in the plugin ZIP, and **DualPyr v4-Fast** is downloaded as an optional fallback)."
+            echo "On first launch, open **XDNA Omni** in the Quick Access Menu and tap **Install NPU Runtime** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime). All three MIT-licensed NPU models (**XDNA-Omni v1**, **XDNA-TSR-1.5x v2**, and **XDNA-VFI v1**) are bundled directly in the plugin ZIP."
             echo
             echo "## Changes"
             echo
@@ -148,4 +150,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" build/ally-framegen.zip build/ally-framegen.zip.sha256 \
-            --title "Ally FrameGen $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag
+            --title "XDNA Omni $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag
