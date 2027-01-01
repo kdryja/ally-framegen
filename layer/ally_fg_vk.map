@@ -1,0 +1,8 @@
+{
+    global:
+        vkNegotiateLoaderLayerInterfaceVersion;
+        ally_vkGetInstanceProcAddr;
+        ally_vkGetDeviceProcAddr;
+    local:
+        *;
+};

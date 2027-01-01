@@ -66,6 +66,11 @@ jobs:
               exit 1
             }
           done
+          EXTRA_SYMS=$(nm -D --defined-only plugin/bin/libally_fg_vk.so | awk '{print $3}' | grep -Ev '^(vkNegotiateLoaderLayerInterfaceVersion|ally_vkGetInstanceProcAddr|ally_vkGetDeviceProcAddr)$' || true)
+          if [ -n "$EXTRA_SYMS" ]; then
+            echo "::error::Unexpected exported symbols in libally_fg_vk.so: $EXTRA_SYMS"
+            exit 1
+          fi
 
           echo "=== ally-fg-npud dynamic section ==="
           readelf -d plugin/bin/ally-fg-npud
@@ -82,8 +87,12 @@ jobs:
       - name: Check Python sources compile
         run: python3 -m py_compile plugin/main.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
 
-      - name: Run backend unit tests
-        run: python3 -m unittest discover -s tests -v
+      - name: Run backend and Vulkan layer spec tests
+        run: |
+          python3 -m unittest discover -s tests -v
+          mkdir -p build
+          g++ -O2 -Wall -Wextra -std=c++17 -Ithird_party/include tests/test_vk_layer.cpp -o build/test_vk_layer -ldl
+          ./build/test_vk_layer plugin/bin/libally_fg_vk.so
 
       - name: Check plugin/dist/index.js parses
         run: node --check plugin/dist/index.js

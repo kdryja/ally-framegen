@@ -26,10 +26,11 @@ $(LAYER_JSON): layer/VkLayer_ALLYFG_frame_generation.json
 
 layer: $(LAYER_SO) $(LAYER_JSON)
 
-$(LAYER_SO): layer/ally_fg_vk.cpp $(SPV_HDR) $(SR_SPV_HDR) common/config.hpp common/ipc.hpp
+$(LAYER_SO): layer/ally_fg_vk.cpp layer/ally_fg_vk.map $(SPV_HDR) $(SR_SPV_HDR) common/config.hpp common/ipc.hpp
 	@mkdir -p $(dir $@)
-	$(CXX) -O2 -std=c++17 -shared -fPIC -fvisibility=hidden \
+	$(CXX) -O2 -std=c++17 -shared -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
 		-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL \
+		-Wl,--version-script=layer/ally_fg_vk.map \
 		-Ithird_party/include \
 		layer/ally_fg_vk.cpp -o $@ -lm
 
@@ -49,6 +50,11 @@ zip: all
 test:
 	$(PYTHON) -m py_compile plugin/main.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
 	$(PYTHON) -m unittest discover -s tests -v
+	@if [ -f "$(LAYER_SO)" ]; then \
+		mkdir -p build && \
+		$(CXX) -O2 -Wall -Wextra -std=c++17 -Ithird_party/include tests/test_vk_layer.cpp -o build/test_vk_layer -ldl && \
+		./build/test_vk_layer "$(LAYER_SO)"; \
+	fi
 
 clean:
 	rm -rf build dist $(LAYER_SO) $(DAEMON_BIN) plugin/__pycache__ tests/__pycache__

@@ -1,6 +1,6 @@
 {
   "name": "xdna-omni",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "AMD XDNA 2 NPU-powered 720p->1080p AI upscaling, single-pass fused SR+FG (XDNA-Omni), and 2x/3x/4x frame generation Vulkan layer for Linux handhelds",
   "type": "module",
   "license": "MIT"

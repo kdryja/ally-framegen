@@ -135,7 +135,8 @@ ProcessIdentity identify_process() {
         id.should_hook = false;
         return id;
     }
-    if (std::getenv("LSFGVK_ENV") != nullptr || std::getenv("LSFGVK_PROFILE") != nullptr) {
+    if (std::getenv("LSFGVK_ENV") != nullptr || std::getenv("LSFGVK_PROFILE") != nullptr
+        || std::getenv("LSFG_PROCESS") != nullptr) {
         id.should_hook = false;
         return id;
     }
@@ -498,6 +499,24 @@ struct DeviceData {
     PFN_vkResetFences ResetFences = nullptr;
 
     VkPhysicalDeviceMemoryProperties memProps{};
+    std::vector<VkQueueFlags> queue_family_flags;
+
+    bool has_graphics_compute_queue() const {
+        if (queue_family_flags.empty()) return true;
+        const VkQueueFlags req = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        for (VkQueueFlags f : queue_family_flags) {
+            if ((f & req) == req) return true;
+        }
+        return false;
+    }
+
+    bool queue_family_supports_graphics_compute(uint32_t qf) const {
+        if (qf == UINT32_MAX) return false;
+        if (queue_family_flags.empty()) return true;
+        if (qf >= queue_family_flags.size()) return false;
+        const VkQueueFlags req = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        return (queue_family_flags[qf] & req) == req;
+    }
 
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req) const {
         for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
@@ -689,6 +708,9 @@ struct SwapchainState {
     VkExtent2D max_image_extent{16384u, 16384u};
     bool virtual_sr = false;
     bool sr_create_failed = false;
+    bool sc_fg_ready = false;
+    bool fg_create_failed = false;
+    bool fifo_mode_allowed = true;
     bool usable = false;
     bool fg_usable = false;
     bool retired = false;
@@ -787,18 +809,22 @@ struct SwapchainState {
 
     SwapchainState(DeviceData* d, VkSurfaceKHR surf, VkSwapchainKHR sc, VkFormat fmt,
                    VkExtent2D real_ext, VkExtent2D game_ext, VkExtent2D max_ext,
-                   bool sr_failed,
+                   bool sr_failed, bool fg_ready, bool fg_failed, bool fifo_ok,
                    std::vector<VkImage> imgs, std::vector<GpuImage> v_lr_imgs,
                    const ProcessIdentity& proc)
         : dev(d), surface(surf), swapchain(sc), sc_images(std::move(imgs)), lr_imgs(std::move(v_lr_imgs)),
           sc_format(fmt), extent(real_ext), lr_extent(game_ext), max_image_extent(max_ext),
-          virtual_sr(!lr_imgs.empty()), sr_create_failed(sr_failed), app_name(proc.display_name),
+          virtual_sr(!lr_imgs.empty()), sr_create_failed(sr_failed),
+          sc_fg_ready(fg_ready), fg_create_failed(fg_failed), fifo_mode_allowed(fifo_ok),
+          app_name(proc.display_name),
           gen_id(g_swapchain_gen_counter.fetch_add(1)),
           ipc(std::make_unique<NpuIpcClient>(proc.display_name)),
           cfg_watch(proc.match_keys) {
-        usable = (extent.width >= 320u && extent.height >= 240u && sc_images.size() >= 2);
-        fg_usable = (extent.width >= allyfg::MAX_ENC_W && extent.height >= allyfg::MAX_ENC_H && sc_images.size() >= 2);
-        prev_enabled = cfg_watch.get().enabled;
+        usable = (extent.width >= 320u && extent.height >= 240u)
+              && (!virtual_sr && !sc_fg_ready ? true : sc_images.size() >= 2);
+        fg_usable = sc_fg_ready && extent.width >= allyfg::MAX_ENC_W
+                 && extent.height >= allyfg::MAX_ENC_H && sc_images.size() >= 2;
+        prev_enabled = cfg_watch.get().enabled && sc_fg_ready;
         prev_async = cfg_watch.get().async_npu;
         prev_sr_npu = cfg_watch.get().upscale_npu;
         prev_model = cfg_watch.get().model;
@@ -877,7 +903,11 @@ struct SwapchainState {
     bool init_sr_gpu(uint32_t qf) {
         if (sr_init_attempted) return sr_ready;
         sr_init_attempted = true;
-        if (!virtual_sr || lr_imgs.size() != sc_images.size()) return false;
+        if (!dev || !virtual_sr || lr_imgs.size() != sc_images.size()) return false;
+        if (!dev->queue_family_supports_graphics_compute(qf)) {
+            std::fprintf(stderr, "[ally-fg-vk] Present queue family %u lacks graphics+compute; bypassing SR\n", qf);
+            return false;
+        }
         queue_family = qf;
 
         auto& d = *dev;
@@ -1085,6 +1115,12 @@ struct SwapchainState {
     bool init_gpu(uint32_t qf) {
         if (gpu_init_attempted) return gpu_ready;
         gpu_init_attempted = true;
+        if (!dev || !sc_fg_ready || !dev->queue_family_supports_graphics_compute(qf)) {
+            if (dev && sc_fg_ready) {
+                std::fprintf(stderr, "[ally-fg-vk] Present queue family %u lacks graphics+compute; bypassing FG\n", qf);
+            }
+            return false;
+        }
         queue_family = qf;
 
         auto& d = *dev;
@@ -1365,12 +1401,15 @@ struct SwapchainState {
     VkResult present(VkQueue queue, uint32_t qf, const VkPresentInfoKHR* orig_info, uint32_t image_idx) {
         std::lock_guard<std::mutex> slk(mu);
         auto& d = *dev;
-        if (!usable || image_idx >= sc_images.size()) {
+        if (!usable || ((virtual_sr || sc_fg_ready) && image_idx >= sc_images.size())) {
             return filter_wsi_result(d.QueuePresentKHR(queue, orig_info), false);
         }
 
         // Poll config live (every frame: ~200ns stat())
         bool cfg_changed = cfg_watch.poll_reload();
+        if (cfg_changed) {
+            live_recreate_sent = false;
+        }
         const allyfg::Config cfg = cfg_watch.get();
 
         // Update FPS counters
@@ -1385,27 +1424,37 @@ struct SwapchainState {
             fps_t0 = now;
         }
 
-        // Check if live Upscaling toggle or Target Resolution change requires a clean swapchain recreate
+        // Check if live Upscaling or FrameGen toggle requires a clean swapchain recreate
         const VkExtent2D desired_hr = cfg.upscale_enabled
             ? compute_upscale_target(lr_extent, cfg.upscale_target, max_image_extent)
             : lr_extent;
         const bool want_virtual = cfg.upscale_enabled && !sr_create_failed
             && (desired_hr.width > lr_extent.width && desired_hr.height > lr_extent.height);
-        const bool need_recreate = !live_recreate_sent && (
-            (want_virtual != virtual_sr)
-            || (virtual_sr && (desired_hr.width != extent.width || desired_hr.height != extent.height))
-        );
+        const bool need_sr_recreate = (want_virtual != virtual_sr)
+            || (virtual_sr && (desired_hr.width != extent.width || desired_hr.height != extent.height));
+        const bool need_fg_recreate = cfg.enabled && !sc_fg_ready && !fg_create_failed
+            && (std::max(lr_extent.width, desired_hr.width) >= allyfg::MAX_ENC_W
+             && std::max(lr_extent.height, desired_hr.height) >= allyfg::MAX_ENC_H)
+            && d.queue_family_supports_graphics_compute(qf);
+        const bool need_recreate = !live_recreate_sent && (need_sr_recreate || need_fg_recreate);
         if (need_recreate) {
             live_recreate_sent = true;
-            std::fprintf(stderr, "[ally-fg-vk] Live upscale config changed (%s %ux%u -> %ux%u); requesting swapchain recreate\n",
-                         want_virtual ? "ON" : "OFF", lr_extent.width, lr_extent.height, desired_hr.width, desired_hr.height);
+            std::fprintf(stderr, "[ally-fg-vk] Live config changed (sr=%s fg=%s %ux%u -> %ux%u); requesting swapchain recreate\n",
+                         want_virtual ? "ON" : "OFF", cfg.enabled ? "ON" : "OFF",
+                         lr_extent.width, lr_extent.height, desired_hr.width, desired_hr.height);
         }
 
         // Helper: submit SR compute upscale (with optional XDNA-TSR-1.5x NPU residual in async or sync mode) and present
         auto present_sr_only = [&]() -> VkResult {
             if (!init_sr_gpu(qf)) {
                 fps_out_cnt++;
-                return filter_wsi_result(d.QueuePresentKHR(queue, orig_info), need_recreate);
+                bool drop_sr = false;
+                if (virtual_sr && !sr_create_failed && !live_recreate_sent) {
+                    sr_create_failed = true;
+                    live_recreate_sent = true;
+                    drop_sr = true;
+                }
+                return filter_wsi_result(d.QueuePresentKHR(queue, orig_info), need_recreate || drop_sr);
             }
             if (sr_fence_submitted[image_idx]) {
                 d.WaitForFences(d.device, 1, &sr_fences[image_idx], VK_TRUE, 500ULL * 1000 * 1000);
@@ -1767,6 +1816,12 @@ struct SwapchainState {
             sub.pSignalSemaphores = &psem;
             if (d.QueueSubmit(queue, 1, &sub, sr_fences[image_idx]) != VK_SUCCESS) {
                 fps_out_cnt++;
+                if (consumed_wait_sems) {
+                    VkPresentInfoKHR pi = *orig_info;
+                    pi.waitSemaphoreCount = 0;
+                    pi.pWaitSemaphores = nullptr;
+                    return filter_wsi_result(d.QueuePresentKHR(queue, &pi), need_recreate);
+                }
                 return filter_wsi_result(d.QueuePresentKHR(queue, orig_info), need_recreate);
             }
             sr_fence_submitted[image_idx] = true;
@@ -1787,9 +1842,9 @@ struct SwapchainState {
             return pr;
         };
 
-        // FrameGen OFF (or swapchain is about to be recreated for a live SR resolution switch):
-        // avoid allocating FG buffers on a dying swapchain.
-        if (!cfg.enabled || need_recreate) {
+        // FrameGen OFF, swapchain created passively without FG flags, or pending recreate:
+        // avoid allocating FG buffers on a passive or dying swapchain.
+        if (!cfg.enabled || !sc_fg_ready || need_recreate) {
             if (prev_enabled) {
                 if (present_fence_submitted) {
                     d.WaitForFences(d.device, 1, &fence_present, VK_TRUE, 500ULL * 1000 * 1000);
@@ -1850,8 +1905,8 @@ struct SwapchainState {
             prev_model = cfg.model;
         }
 
-        // Patch VkSwapchainPresentModeInfoEXT to FIFO if configured
-        if (cfg.present_mode == allyfg::PresentModeCfg::Fifo) {
+        // Patch VkSwapchainPresentModeInfoEXT to FIFO if configured and permitted by swapchain creation
+        if (cfg.present_mode == allyfg::PresentModeCfg::Fifo && fifo_mode_allowed) {
             auto* p = const_cast<VkBaseOutStructure*>(reinterpret_cast<const VkBaseOutStructure*>(orig_info->pNext));
             while (p) {
                 if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
@@ -2172,6 +2227,12 @@ struct SwapchainState {
         sub_cap.pCommandBuffers = &cmd_capture;
         if (d.QueueSubmit(queue, 1, &sub_cap, fence_capture) != VK_SUCCESS) {
             fps_out_cnt++;
+            if (fg_cap_consumed_wait) {
+                VkPresentInfoKHR pi = *orig_info;
+                pi.waitSemaphoreCount = 0;
+                pi.pWaitSemaphores = nullptr;
+                return filter_wsi_result(d.QueuePresentKHR(queue, &pi), need_recreate);
+            }
             return filter_wsi_result(d.QueuePresentKHR(queue, orig_info), need_recreate);
         }
         d.WaitForFences(d.device, 1, &fence_capture, VK_TRUE, 500ULL * 1000 * 1000);
@@ -2574,16 +2635,32 @@ struct SwapchainState {
 // =========================================================================
 // Global Layer State & Hooks
 // =========================================================================
+struct QueueInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t family = UINT32_MAX;
+};
+
 std::mutex g_mu;
 std::unordered_map<void*, std::unique_ptr<InstanceData>> g_instances;
 std::unordered_map<void*, std::unique_ptr<DeviceData>> g_devices;
-std::unordered_map<VkQueue, uint32_t> g_queue_families;
+std::unordered_map<VkQueue, QueueInfo> g_queues;
 std::unordered_map<VkSwapchainKHR, std::shared_ptr<SwapchainState>> g_swapchains;
 bool g_proc_init = false;
 ProcessIdentity g_proc;
 
 inline void* dispatch_key(void* handle) {
     return *reinterpret_cast<void**>(handle);
+}
+
+InstanceData* find_instance_for_physdev_locked(VkPhysicalDevice physicalDevice) {
+    if (physicalDevice != VK_NULL_HANDLE) {
+        auto it = g_instances.find(dispatch_key(physicalDevice));
+        if (it != g_instances.end()) return it->second.get();
+    }
+    if (g_instances.size() == 1) {
+        return g_instances.begin()->second.get();
+    }
+    return nullptr;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateInstance(
@@ -2626,6 +2703,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateInstance(
 }
 
 VKAPI_ATTR void VKAPI_CALL ally_vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
+    if (instance == VK_NULL_HANDLE) return;
     PFN_vkDestroyInstance nextDestroy = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -2665,7 +2743,29 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateDevice(
         cbNode = reinterpret_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(cbNode->pNext));
     }
 
-    auto nextCreate = reinterpret_cast<PFN_vkCreateDevice>(nextGIPA(VK_NULL_HANDLE, "vkCreateDevice"));
+    // Per Vulkan spec, vkCreateDevice is an instance-level command and must be queried
+    // with a valid VkInstance handle (strict layers like lsfg-vk 2.x and openfg return
+    // nullptr when passed VK_NULL_HANDLE).
+    VkInstance vk_inst = VK_NULL_HANDLE;
+    PFN_vkCreateDevice instCreate = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (InstanceData* inst = find_instance_for_physdev_locked(physicalDevice)) {
+            vk_inst = inst->instance;
+            instCreate = inst->CreateDevice;
+        }
+    }
+
+    PFN_vkCreateDevice nextCreate = nullptr;
+    if (vk_inst != VK_NULL_HANDLE && nextGIPA) {
+        nextCreate = reinterpret_cast<PFN_vkCreateDevice>(nextGIPA(vk_inst, "vkCreateDevice"));
+    }
+    if (!nextCreate && instCreate) {
+        nextCreate = instCreate;
+    }
+    if (!nextCreate && nextGIPA) {
+        nextCreate = reinterpret_cast<PFN_vkCreateDevice>(nextGIPA(VK_NULL_HANDLE, "vkCreateDevice"));
+    }
     if (!nextCreate) return VK_ERROR_INITIALIZATION_FAILED;
 
     VkResult res = nextCreate(physicalDevice, pCreateInfo, pAllocator, pDevice);
@@ -2742,12 +2842,23 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateDevice(
 
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_instances.find(dispatch_key(physicalDevice));
-        if (it != g_instances.end()) {
-            dev->inst = it->second.get();
-            dev->active = it->second->active;
+        if (InstanceData* inst = find_instance_for_physdev_locked(physicalDevice)) {
+            dev->inst = inst;
+            dev->active = inst->active && (dev->CreateSwapchainKHR != nullptr) && (dev->QueuePresentKHR != nullptr);
             if (dev->active && dev->inst->GetPhysicalDeviceMemoryProperties) {
                 dev->inst->GetPhysicalDeviceMemoryProperties(physicalDevice, &dev->memProps);
+            }
+            if (dev->active && dev->inst->GetPhysicalDeviceQueueFamilyProperties) {
+                uint32_t qf_cnt = 0;
+                dev->inst->GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &qf_cnt, nullptr);
+                if (qf_cnt > 0) {
+                    std::vector<VkQueueFamilyProperties> qprops(qf_cnt);
+                    dev->inst->GetPhysicalDeviceQueueFamilyProperties(physicalDevice, &qf_cnt, qprops.data());
+                    dev->queue_family_flags.resize(qf_cnt);
+                    for (uint32_t i = 0; i < qf_cnt; ++i) {
+                        dev->queue_family_flags[i] = qprops[i].queueFlags;
+                    }
+                }
             }
         }
         g_devices[dispatch_key(*pDevice)] = std::move(dev);
@@ -2756,6 +2867,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateDevice(
 }
 
 VKAPI_ATTR void VKAPI_CALL ally_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+    if (device == VK_NULL_HANDLE) return;
     PFN_vkDestroyDevice nextDestroy = nullptr;
     std::vector<std::shared_ptr<SwapchainState>> dead_scs;
     std::unique_ptr<DeviceData> dead_dev;
@@ -2767,6 +2879,13 @@ VKAPI_ATTR void VKAPI_CALL ally_vkDestroyDevice(VkDevice device, const VkAllocat
                 it = g_swapchains.erase(it);
             } else {
                 ++it;
+            }
+        }
+        for (auto qit = g_queues.begin(); qit != g_queues.end(); ) {
+            if (qit->second.device == device) {
+                qit = g_queues.erase(qit);
+            } else {
+                ++qit;
             }
         }
         auto it = g_devices.find(dispatch_key(device));
@@ -2782,6 +2901,7 @@ VKAPI_ATTR void VKAPI_CALL ally_vkDestroyDevice(VkDevice device, const VkAllocat
 }
 
 VKAPI_ATTR void VKAPI_CALL ally_vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
+    if (device == VK_NULL_HANDLE) return;
     DeviceData* d = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -2792,12 +2912,13 @@ VKAPI_ATTR void VKAPI_CALL ally_vkGetDeviceQueue(VkDevice device, uint32_t queue
         d->GetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
         if (pQueue && *pQueue) {
             std::lock_guard<std::mutex> lk(g_mu);
-            g_queue_families[*pQueue] = queueFamilyIndex;
+            g_queues[*pQueue] = QueueInfo{device, queueFamilyIndex};
         }
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL ally_vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
+    if (device == VK_NULL_HANDLE) return;
     DeviceData* d = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -2808,7 +2929,7 @@ VKAPI_ATTR void VKAPI_CALL ally_vkGetDeviceQueue2(VkDevice device, const VkDevic
         d->GetDeviceQueue2(device, pQueueInfo, pQueue);
         if (pQueue && *pQueue && pQueueInfo) {
             std::lock_guard<std::mutex> lk(g_mu);
-            g_queue_families[*pQueue] = pQueueInfo->queueFamilyIndex;
+            g_queues[*pQueue] = QueueInfo{device, pQueueInfo->queueFamilyIndex};
         }
     }
 }
@@ -2818,6 +2939,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         const VkSwapchainCreateInfoKHR* pCreateInfo,
         const VkAllocationCallbacks* pAllocator,
         VkSwapchainKHR* pSwapchain) {
+    if (device == VK_NULL_HANDLE || !pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
     DeviceData* d = nullptr;
     ProcessIdentity proc;
     {
@@ -2836,132 +2958,235 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         }
     }
 
+    if (!d->CreateSwapchainKHR) return VK_ERROR_INITIALIZATION_FAILED;
     if (!d->active) {
         return d->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
     }
 
-    VkSwapchainCreateInfoKHR mod = *pCreateInfo;
     const VkExtent2D lr_ext = pCreateInfo->imageExtent;
     allyfg::Config cfg = allyfg::load_config(proc.match_keys);
 
-    bool can_hook = (lr_ext.width >= 320u && lr_ext.height >= 240u);
+    const bool can_hook = (lr_ext.width >= 320u && lr_ext.height >= 240u);
+    const bool want_fg = can_hook && cfg.enabled;
+    const bool want_sr = can_hook && cfg.upscale_enabled;
+
+    // Passive zero-mutation passthrough when both FrameGen and Upscaling are OFF:
+    // leaves minImageCount, imageUsage, and presentMode 100% untouched (zero extra VRAM,
+    // zero crashes on games with fixed swapchain counts), while still tracking the swapchain
+    // so toggling FG or Upscaling ON live mid-game triggers a single clean recreate.
+    if (!want_fg && !want_sr) {
+        VkResult res = d->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+        if (res != VK_SUCCESS) return res;
+        if (can_hook) {
+            VkExtent2D max_ext{16384u, 16384u};
+            if (d->inst && d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR) {
+                VkSurfaceCapabilitiesKHR caps{};
+                if (d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physdev, pCreateInfo->surface, &caps) == VK_SUCCESS) {
+                    max_ext = caps.maxImageExtent;
+                }
+            }
+            auto st = std::make_shared<SwapchainState>(
+                d, pCreateInfo->surface, *pSwapchain, pCreateInfo->imageFormat,
+                lr_ext, lr_ext, max_ext,
+                false, false, false, true,
+                std::vector<VkImage>{}, std::vector<GpuImage>{}, proc);
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_swapchains[*pSwapchain] = std::move(st);
+        }
+        return VK_SUCCESS;
+    }
+
+    // Check whether FIFO is allowed if VkSwapchainPresentModesCreateInfoEXT restricts modes
+    bool fifo_ok = true;
+    {
+        auto* pm_node = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+        while (pm_node) {
+            if (pm_node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT) {
+                auto* pmi = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(pm_node);
+                fifo_ok = false;
+                for (uint32_t j = 0; j < pmi->presentModeCount; ++j) {
+                    if (pmi->pPresentModes[j] == VK_PRESENT_MODE_FIFO_KHR) {
+                        fifo_ok = true;
+                        break;
+                    }
+                }
+                break;
+            }
+            pm_node = pm_node->pNext;
+        }
+    }
+
+    VkSwapchainCreateInfoKHR mod = *pCreateInfo;
     bool try_virtual_sr = false;
+    bool try_fg = false;
     bool sr_create_failed = false;
+    bool fg_create_failed = false;
     VkExtent2D hr_ext = lr_ext;
     VkExtent2D max_ext{16384u, 16384u};
-    if (can_hook && d->inst && d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR) {
+
+    if (d->has_graphics_compute_queue() && d->inst && d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR) {
         VkSurfaceCapabilitiesKHR caps{};
         if (d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physdev, mod.surface, &caps) == VK_SUCCESS) {
             max_ext = caps.maxImageExtent;
-            VkImageUsageFlags req = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            if ((caps.supportedUsageFlags & req) == req) {
-                mod.imageUsage |= req;
-                // Reserve up to +3 extra images so live 2x/3x/4x switching (even when enabled mid-game!) never deadlocks
-                uint32_t want = mod.minImageCount + 3u;
-                if (caps.maxImageCount > 0 && want > caps.maxImageCount) want = caps.maxImageCount;
-                mod.minImageCount = std::max(mod.minImageCount, want);
-                // Only force FIFO at swapchain creation if FG is enabled for this game; otherwise leave native presentMode untouched!
-                if (cfg.enabled && cfg.present_mode == allyfg::PresentModeCfg::Fifo) {
-                    mod.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            const VkImageUsageFlags fg_req = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            const VkImageUsageFlags sr_req = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+            if (want_fg) {
+                if ((caps.supportedUsageFlags & fg_req) == fg_req) {
+                    mod.imageUsage |= fg_req;
+                    // Reserve extra images for 2x/3x/4x live switching, capped at 8 (matching lsfg-vk / openfg)
+                    uint32_t want = mod.minImageCount + 3u;
+                    uint32_t cap = (caps.maxImageCount > 0) ? std::min(caps.maxImageCount, 8u) : 8u;
+                    if (want > cap) want = cap;
+                    mod.minImageCount = std::max(mod.minImageCount, want);
+                    if (cfg.present_mode == allyfg::PresentModeCfg::Fifo && fifo_ok) {
+                        mod.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                    }
+                    try_fg = true;
+                } else {
+                    fg_create_failed = true;
                 }
-                if (cfg.upscale_enabled) {
+            }
+            if (want_sr) {
+                if ((caps.supportedUsageFlags & sr_req) == sr_req) {
                     hr_ext = compute_upscale_target(lr_ext, cfg.upscale_target, caps.maxImageExtent);
                     if (hr_ext.width > lr_ext.width && hr_ext.height > lr_ext.height) {
+                        mod.imageUsage |= sr_req;
                         mod.imageExtent = hr_ext;
                         try_virtual_sr = true;
                     }
+                } else {
+                    sr_create_failed = true;
                 }
-            } else {
-                can_hook = false;
             }
         }
+    } else {
+        if (want_fg) fg_create_failed = true;
+        if (want_sr) sr_create_failed = true;
     }
 
-    VkResult res = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
+    VkResult res = d->CreateSwapchainKHR(device, (try_fg || try_virtual_sr) ? &mod : pCreateInfo, pAllocator, pSwapchain);
     if (res != VK_SUCCESS && try_virtual_sr) {
-        // Fallback 1: retry at LR extent (with FG hooks preserved)
+        // Fallback 1: retry at LR extent (oldSwapchain is already retired on failed create per Vulkan spec)
         try_virtual_sr = false;
         sr_create_failed = true;
+        mod.oldSwapchain = VK_NULL_HANDLE;
         mod.imageExtent = lr_ext;
         hr_ext = lr_ext;
-        res = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
+        if (try_fg) {
+            res = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
+        } else {
+            VkSwapchainCreateInfoKHR orig_retry = *pCreateInfo;
+            orig_retry.oldSwapchain = VK_NULL_HANDLE;
+            res = d->CreateSwapchainKHR(device, &orig_retry, pAllocator, pSwapchain);
+        }
     }
-    if (res != VK_SUCCESS) {
-        // Fallback 2: retry unmodified createInfo if our bumped imageCount/usage was rejected
+    if (res != VK_SUCCESS && (try_fg || try_virtual_sr)) {
+        // Fallback 2: retry unmodified createInfo (with null oldSwapchain) if bumped imageCount/usage was rejected
         try_virtual_sr = false;
+        try_fg = false;
+        if (want_fg) fg_create_failed = true;
+        if (want_sr) sr_create_failed = true;
         hr_ext = lr_ext;
-        res = d->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
-        if (res != VK_SUCCESS) return res;
-        can_hook = false;
+        VkSwapchainCreateInfoKHR orig_retry = *pCreateInfo;
+        orig_retry.oldSwapchain = VK_NULL_HANDLE;
+        res = d->CreateSwapchainKHR(device, &orig_retry, pAllocator, pSwapchain);
     }
+    if (res != VK_SUCCESS) return res;
 
-    if (can_hook) {
+    std::vector<VkImage> imgs;
+    std::vector<GpuImage> v_lr_imgs;
+    if ((try_fg || try_virtual_sr) && d->GetSwapchainImagesKHR) {
         uint32_t cnt = 0;
         if (d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt, nullptr) == VK_SUCCESS && cnt > 0) {
-            std::vector<VkImage> imgs(cnt);
-            if (d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt, imgs.data()) == VK_SUCCESS) {
-                std::vector<GpuImage> v_lr_imgs;
-                if (try_virtual_sr) {
-                    // Forward VkImageFormatListCreateInfo if game requested mutable swapchain formats (DXVK/vkd3d-proton!)
-                    VkImageFormatListCreateInfo fmt_list{};
-                    const void* lr_pnext = nullptr;
-                    auto* pn = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
-                    while (pn) {
-                        if (pn->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
-                            auto* src_fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(pn);
-                            fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
-                            fmt_list.pNext = nullptr;
-                            fmt_list.viewFormatCount = src_fl->viewFormatCount;
-                            fmt_list.pViewFormats = src_fl->pViewFormats;
-                            lr_pnext = &fmt_list;
-                            break;
-                        }
-                        pn = pn->pNext;
-                    }
-                    VkImageCreateFlags lr_flags = (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
-                        ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
-                        : 0u;
-                    VkImageUsageFlags lr_usage = pCreateInfo->imageUsage
-                        | VK_IMAGE_USAGE_SAMPLED_BIT
-                        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            imgs.resize(cnt);
+            if (d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt, imgs.data()) != VK_SUCCESS) {
+                imgs.clear();
+            }
+        }
+        if (imgs.empty()) {
+            try_fg = false;
+            try_virtual_sr = false;
+            if (want_fg) fg_create_failed = true;
+            if (want_sr) sr_create_failed = true;
+        } else if (try_virtual_sr) {
+            // Forward VkImageFormatListCreateInfo if game requested mutable swapchain formats (DXVK/vkd3d-proton!)
+            VkImageFormatListCreateInfo fmt_list{};
+            const void* lr_pnext = nullptr;
+            auto* pn = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+            while (pn) {
+                if (pn->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+                    auto* src_fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(pn);
+                    fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+                    fmt_list.pNext = nullptr;
+                    fmt_list.viewFormatCount = src_fl->viewFormatCount;
+                    fmt_list.pViewFormats = src_fl->pViewFormats;
+                    lr_pnext = &fmt_list;
+                    break;
+                }
+                pn = pn->pNext;
+            }
+            VkImageCreateFlags lr_flags = (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
+                ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+                : 0u;
+            VkImageUsageFlags lr_usage = pCreateInfo->imageUsage
+                | VK_IMAGE_USAGE_SAMPLED_BIT
+                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
-                    v_lr_imgs.resize(cnt);
-                    bool all_ok = true;
-                    for (uint32_t i = 0; i < cnt; ++i) {
-                        if (!v_lr_imgs[i].create(*d, lr_ext.width, lr_ext.height, pCreateInfo->imageFormat,
-                                                 lr_usage, lr_flags, lr_pnext)) {
-                            all_ok = false;
-                            break;
+            v_lr_imgs.resize(imgs.size());
+            bool all_ok = true;
+            for (size_t i = 0; i < imgs.size(); ++i) {
+                if (!v_lr_imgs[i].create(*d, lr_ext.width, lr_ext.height, pCreateInfo->imageFormat,
+                                         lr_usage, lr_flags, lr_pnext)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (!all_ok) {
+                for (auto& im : v_lr_imgs) im.destroy(*d);
+                v_lr_imgs.clear();
+                // Destroy oversized HR swapchain and fall back cleanly to LR swapchain
+                d->DestroySwapchainKHR(device, *pSwapchain, pAllocator);
+                *pSwapchain = VK_NULL_HANDLE;
+                mod.oldSwapchain = VK_NULL_HANDLE;
+                mod.imageExtent = lr_ext;
+                hr_ext = lr_ext;
+                try_virtual_sr = false;
+                sr_create_failed = true;
+                if (try_fg) {
+                    res = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
+                } else {
+                    VkSwapchainCreateInfoKHR orig_retry = *pCreateInfo;
+                    orig_retry.oldSwapchain = VK_NULL_HANDLE;
+                    res = d->CreateSwapchainKHR(device, &orig_retry, pAllocator, pSwapchain);
+                }
+                if (res != VK_SUCCESS) return res;
+                imgs.clear();
+                if (try_fg) {
+                    uint32_t cnt2 = 0;
+                    if (d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt2, nullptr) == VK_SUCCESS && cnt2 > 0) {
+                        imgs.resize(cnt2);
+                        if (d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt2, imgs.data()) != VK_SUCCESS) {
+                            imgs.clear();
+                            try_fg = false;
+                            fg_create_failed = true;
                         }
-                    }
-                    if (!all_ok) {
-                        for (auto& im : v_lr_imgs) im.destroy(*d);
-                        v_lr_imgs.clear();
-                        // Destroy oversized HR swapchain and fall back cleanly to LR swapchain
-                        d->DestroySwapchainKHR(device, *pSwapchain, pAllocator);
-                        *pSwapchain = VK_NULL_HANDLE;
-                        mod.oldSwapchain = VK_NULL_HANDLE;
-                        mod.imageExtent = lr_ext;
-                        hr_ext = lr_ext;
-                        try_virtual_sr = false;
-                        sr_create_failed = true;
-                        res = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
-                        if (res != VK_SUCCESS) return res;
-                        cnt = 0;
-                        d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt, nullptr);
-                        imgs.resize(cnt);
-                        d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt, imgs.data());
+                    } else {
+                        try_fg = false;
+                        fg_create_failed = true;
                     }
                 }
-                auto st = std::make_shared<SwapchainState>(
-                    d, pCreateInfo->surface, *pSwapchain, mod.imageFormat,
-                    hr_ext, lr_ext, max_ext, sr_create_failed,
-                    std::move(imgs), std::move(v_lr_imgs), proc);
-                std::lock_guard<std::mutex> lk(g_mu);
-                g_swapchains[*pSwapchain] = std::move(st);
             }
         }
     }
+
+    auto st = std::make_shared<SwapchainState>(
+        d, pCreateInfo->surface, *pSwapchain, mod.imageFormat,
+        hr_ext, lr_ext, max_ext,
+        sr_create_failed, try_fg, fg_create_failed, fifo_ok,
+        std::move(imgs), std::move(v_lr_imgs), proc);
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_swapchains[*pSwapchain] = std::move(st);
     return VK_SUCCESS;
 }
 
@@ -2970,6 +3195,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkGetSwapchainImagesKHR(
         VkSwapchainKHR swapchain,
         uint32_t* pSwapchainImageCount,
         VkImage* pSwapchainImages) {
+    if (device == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
     DeviceData* d = nullptr;
     std::shared_ptr<SwapchainState> st;
     {
@@ -3005,6 +3231,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkAcquireNextImageKHR(
         VkSemaphore semaphore,
         VkFence fence,
         uint32_t* pImageIndex) {
+    if (device == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
     DeviceData* d = nullptr;
     std::shared_ptr<SwapchainState> st;
     {
@@ -3026,6 +3253,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkAcquireNextImage2KHR(
         VkDevice device,
         const VkAcquireNextImageInfoKHR* pAcquireInfo,
         uint32_t* pImageIndex) {
+    if (device == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
     DeviceData* d = nullptr;
     std::shared_ptr<SwapchainState> st;
     {
@@ -3049,16 +3277,19 @@ VKAPI_ATTR void VKAPI_CALL ally_vkDestroySwapchainKHR(
         VkDevice device,
         VkSwapchainKHR swapchain,
         const VkAllocationCallbacks* pAllocator) {
+    if (device == VK_NULL_HANDLE) return;
     DeviceData* d = nullptr;
     std::shared_ptr<SwapchainState> dead;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         auto it = g_devices.find(dispatch_key(device));
         if (it != g_devices.end()) d = it->second.get();
-        auto sit = g_swapchains.find(swapchain);
-        if (sit != g_swapchains.end()) {
-            dead = std::move(sit->second);
-            g_swapchains.erase(sit);
+        if (swapchain != VK_NULL_HANDLE) {
+            auto sit = g_swapchains.find(swapchain);
+            if (sit != g_swapchains.end()) {
+                dead = std::move(sit->second);
+                g_swapchains.erase(sit);
+            }
         }
     }
     dead.reset();
@@ -3067,15 +3298,16 @@ VKAPI_ATTR void VKAPI_CALL ally_vkDestroySwapchainKHR(
 
 VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     if (!pPresentInfo || pPresentInfo->swapchainCount == 0) return VK_SUCCESS;
+    if (queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
     if (pPresentInfo->swapchainCount == 1) {
         std::shared_ptr<SwapchainState> st;
-        uint32_t qf = 0;
+        uint32_t qf = UINT32_MAX;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             auto sit = g_swapchains.find(pPresentInfo->pSwapchains[0]);
             if (sit != g_swapchains.end()) st = sit->second;
-            auto qit = g_queue_families.find(queue);
-            if (qit != g_queue_families.end()) qf = qit->second;
+            auto qit = g_queues.find(queue);
+            if (qit != g_queues.end()) qf = qit->second.family;
         }
         if (st) {
             VkResult r = st->present(queue, qf, pPresentInfo, pPresentInfo->pImageIndices[0]);
@@ -3086,11 +3318,30 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
     DeviceData* d = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_devices.find(dispatch_key(queue));
-        if (it != g_devices.end()) d = it->second.get();
+        auto qit = g_queues.find(queue);
+        if (qit != g_queues.end() && qit->second.device != VK_NULL_HANDLE) {
+            auto it = g_devices.find(dispatch_key(qit->second.device));
+            if (it != g_devices.end()) d = it->second.get();
+        }
+        if (!d) {
+            auto it = g_devices.find(dispatch_key(queue));
+            if (it != g_devices.end()) d = it->second.get();
+        }
     }
     if (d && d->QueuePresentKHR) return d->QueuePresentKHR(queue, pPresentInfo);
     return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+PFN_vkVoidFunction lookup_device_hook(const char* pName) {
+    if (std::strcmp(pName, "vkGetDeviceQueue") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue);
+    if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue2);
+    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)    return reinterpret_cast<PFN_vkVoidFunction>(ally_vkCreateSwapchainKHR);
+    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroySwapchainKHR);
+    if (std::strcmp(pName, "vkGetSwapchainImagesKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetSwapchainImagesKHR);
+    if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkAcquireNextImageKHR);
+    if (std::strcmp(pName, "vkAcquireNextImage2KHR") == 0)  return reinterpret_cast<PFN_vkVoidFunction>(ally_vkAcquireNextImage2KHR);
+    if (std::strcmp(pName, "vkQueuePresentKHR") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueuePresentKHR);
+    return nullptr;
 }
 
 } // namespace
@@ -3101,6 +3352,7 @@ VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 ally_vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     if (!pName) return nullptr;
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceProcAddr);
+    if (device == VK_NULL_HANDLE) return nullptr;
     if (std::strcmp(pName, "vkDestroyDevice") == 0)     return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroyDevice);
 
     PFN_vkGetDeviceProcAddr nextGDPA = nullptr;
@@ -3113,17 +3365,12 @@ ally_vkGetDeviceProcAddr(VkDevice device, const char* pName) {
             dev_active = it->second->active;
         }
     }
+    PFN_vkVoidFunction nextFn = nextGDPA ? nextGDPA(device, pName) : nullptr;
+    if (!nextFn) return nullptr;
     if (dev_active) {
-        if (std::strcmp(pName, "vkGetDeviceQueue") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue);
-        if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue2);
-        if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)    return reinterpret_cast<PFN_vkVoidFunction>(ally_vkCreateSwapchainKHR);
-        if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroySwapchainKHR);
-        if (std::strcmp(pName, "vkGetSwapchainImagesKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetSwapchainImagesKHR);
-        if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkAcquireNextImageKHR);
-        if (std::strcmp(pName, "vkAcquireNextImage2KHR") == 0)  return reinterpret_cast<PFN_vkVoidFunction>(ally_vkAcquireNextImage2KHR);
-        if (std::strcmp(pName, "vkQueuePresentKHR") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueuePresentKHR);
+        if (PFN_vkVoidFunction hook = lookup_device_hook(pName)) return hook;
     }
-    return nextGDPA ? nextGDPA(device, pName) : nullptr;
+    return nextFn;
 }
 
 VK_LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -3131,27 +3378,29 @@ ally_vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
     if (!pName) return nullptr;
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetInstanceProcAddr);
     if (std::strcmp(pName, "vkCreateInstance") == 0)      return reinterpret_cast<PFN_vkVoidFunction>(ally_vkCreateInstance);
-    if (std::strcmp(pName, "vkDestroyInstance") == 0)     return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroyInstance);
     if (std::strcmp(pName, "vkCreateDevice") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(ally_vkCreateDevice);
-    // Also expose device hooks via GIPA (required by some loaders/apps)
     if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceProcAddr);
+    if (instance == VK_NULL_HANDLE) return nullptr;
+
+    if (std::strcmp(pName, "vkDestroyInstance") == 0)     return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroyInstance);
     if (std::strcmp(pName, "vkDestroyDevice") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroyDevice);
-    if (std::strcmp(pName, "vkGetDeviceQueue") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue);
-    if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue2);
-    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)    return reinterpret_cast<PFN_vkVoidFunction>(ally_vkCreateSwapchainKHR);
-    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroySwapchainKHR);
-    if (std::strcmp(pName, "vkGetSwapchainImagesKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetSwapchainImagesKHR);
-    if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkAcquireNextImageKHR);
-    if (std::strcmp(pName, "vkAcquireNextImage2KHR") == 0)  return reinterpret_cast<PFN_vkVoidFunction>(ally_vkAcquireNextImage2KHR);
-    if (std::strcmp(pName, "vkQueuePresentKHR") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueuePresentKHR);
 
     PFN_vkGetInstanceProcAddr nextGIPA = nullptr;
-    if (instance != VK_NULL_HANDLE) {
+    bool inst_active = false;
+    {
         std::lock_guard<std::mutex> lk(g_mu);
         auto it = g_instances.find(dispatch_key(instance));
-        if (it != g_instances.end()) nextGIPA = it->second->nextGIPA;
+        if (it != g_instances.end()) {
+            nextGIPA = it->second->nextGIPA;
+            inst_active = it->second->active;
+        }
     }
-    return nextGIPA ? nextGIPA(instance, pName) : nullptr;
+    PFN_vkVoidFunction nextFn = nextGIPA ? nextGIPA(instance, pName) : nullptr;
+    if (!nextFn) return nullptr;
+    if (inst_active) {
+        if (PFN_vkVoidFunction hook = lookup_device_hook(pName)) return hook;
+    }
+    return nextFn;
 }
 
 VK_LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL
