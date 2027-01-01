@@ -1,6 +1,6 @@
 // ally-fg-npud — Host AMD XDNA 2 NPU daemon for XDNA Omni on Linux
 // Supports:
-//   - XDNA-Omni v1:   single-pass fused 720p->1080p temporal SR + 320x180 16-ch VFI (~8.6 ms)
+//   - XDNA-Omni v2:   single-pass fused 720p->1080p temporal SR + 320x180 16-ch VFI (~8.6-9.2 ms)
 //   - XDNA-TSR-1.5x:  standalone 720p->1080p temporal neural SR (~7.4-8.0 ms)
 //   - XDNA-VFI v1:    standalone 512x288->256x144 native-16:9 VFI (~5.8 ms)
 // Clean-room C++17 implementation (MIT License)
@@ -182,7 +182,7 @@ inline bool is_scene_cut(float mean_diff, float rgb_hist_l1) {
 }
 
 // =========================================================================
-// AMD XDNA 2 NPU Engine (XDNA-Omni v1 + XDNA-TSR-1.5x + XDNA-VFI v1)
+// AMD XDNA 2 NPU Engine (XDNA-Omni v2 + XDNA-TSR-1.5x + XDNA-VFI v1)
 // =========================================================================
 class NpuEngine {
 public:
@@ -417,7 +417,7 @@ public:
         if (omni_loaded_) return;
         std::string mpath = omni_model_path();
         if (!file_exists(mpath)) {
-            throw std::runtime_error("XDNA-Omni v1 ONNX model not installed");
+            throw std::runtime_error("XDNA-Omni ONNX model not installed");
         }
         auto t0 = Clock::now();
         ensure_env();
@@ -479,7 +479,7 @@ public:
         omni_loaded_ = true;
         reset_omni_ring();
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-Omni v1 (fused 720p->1080p SR + 320x180 VFI XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
+        std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-Omni v2 (fused 720p->1080p SR + 320x180 VFI XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
         std::fflush(stderr);
     }
 
@@ -1543,20 +1543,51 @@ int main(int argc, char** argv) {
     setenv("XILINX_XRT", runtime_dir.c_str(), 1);
 
     // Raise soft RLIMIT_MEMLOCK to hard limit before --bench OR daemon mode so amdxdna BO mmap succeeds
+    bool memlock_too_low = false;
+    uint64_t memlock_bytes = 0;
     {
         struct rlimit rl{};
         if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
             if (rl.rlim_cur < rl.rlim_max) {
                 rl.rlim_cur = rl.rlim_max;
                 setrlimit(RLIMIT_MEMLOCK, &rl);
+                getrlimit(RLIMIT_MEMLOCK, &rl);
+            }
+            if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < (64ULL * 1024ULL * 1024ULL)) {
+                memlock_too_low = true;
+                memlock_bytes = static_cast<uint64_t>(rl.rlim_cur);
             }
             if (!bench_mode) {
                 std::fprintf(stderr, "[ally-fg-npud] RLIMIT_MEMLOCK soft=%llu hard=%llu\n",
                              static_cast<unsigned long long>(rl.rlim_cur),
                              static_cast<unsigned long long>(rl.rlim_max));
+                if (memlock_too_low) {
+                    std::fprintf(stderr,
+                                 "[ally-fg-npud] WARNING: RLIMIT_MEMLOCK is only %llu bytes (need >= 64 MB for amdxdna DMA BOs). "
+                                 "Add '* soft memlock unlimited' and '* hard memlock unlimited' to "
+                                 "/etc/security/limits.d/90-ally-fg-memlock.conf and reboot.\n",
+                                 static_cast<unsigned long long>(memlock_bytes));
+                }
             }
         }
     }
+
+    auto format_npu_error = [&](const std::exception& e) -> std::string {
+        if (!memlock_too_low) return e.what();
+        char buf[320];
+        if (memlock_bytes >= (1024ULL * 1024ULL)) {
+            std::snprintf(buf, sizeof(buf),
+                          "RLIMIT_MEMLOCK too low (%llu MB, need >=64 MB) - add '* soft/hard memlock unlimited' in "
+                          "/etc/security/limits.d/90-ally-fg-memlock.conf and reboot. Detail: ",
+                          static_cast<unsigned long long>(memlock_bytes / (1024ULL * 1024ULL)));
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "RLIMIT_MEMLOCK too low (%llu KB, need >=64 MB) - add '* soft/hard memlock unlimited' in "
+                          "/etc/security/limits.d/90-ally-fg-memlock.conf and reboot. Detail: ",
+                          static_cast<unsigned long long>(memlock_bytes / 1024ULL));
+        }
+        return std::string(buf) + e.what();
+    };
 
     std::unique_ptr<NpuEngine> engine_ptr;
     try {
@@ -1650,7 +1681,7 @@ int main(int argc, char** argv) {
         };
         auto run_omni_bench = [&]() {
             if (!engine.has_omni_model()) {
-                throw std::runtime_error("XDNA-Omni v1 ONNX model not installed");
+                throw std::runtime_error("XDNA-Omni ONNX model not installed");
             }
             auto sr_slot = std::make_unique<allyfg::SrShmSlot>();
             auto fg_slot = std::make_unique<allyfg::ShmSlot>();
@@ -1681,7 +1712,7 @@ int main(int argc, char** argv) {
             double avg_cpu = sum_cpu / 20.0;
             double avg_tot = avg_npu + avg_cpu;
             double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
-            std::printf("BENCH XDNA-Omni v1 (SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+            std::printf("BENCH XDNA-Omni v2 (SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
                         avg_npu, avg_cpu, avg_tot, fps);
         };
         try {
@@ -1702,7 +1733,8 @@ int main(int argc, char** argv) {
             }
             return 0;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "BENCH FAILED: %s\n", e.what());
+            std::string msg = format_npu_error(e);
+            std::fprintf(stderr, "BENCH FAILED: %s\n", msg.c_str());
             return 1;
         }
     }
@@ -1772,8 +1804,8 @@ int main(int argc, char** argv) {
             tel.npu_loaded = engine.is_loaded();
         } catch (const std::exception& e) {
             tel.state = "error";
-            tel.last_error = e.what();
-            std::fprintf(stderr, "[ally-fg-npud] Preload failed: %s\n", e.what());
+            tel.last_error = format_npu_error(e);
+            std::fprintf(stderr, "[ally-fg-npud] Preload failed: %s\n", tel.last_error.c_str());
         }
     }
     write_stats(stats_path, tel);
@@ -2011,8 +2043,8 @@ int main(int argc, char** argv) {
                                 c->shm->sr_slots[req.slot].ready = 0;
                                 tel.npu_loaded = engine.is_loaded();
                                 tel.sr_active = false;
-                                tel.last_error = e.what();
-                                std::fprintf(stderr, "[ally-fg-npud] NPU SR error (unloaded SR session; falling back to spatial): %s\n", e.what());
+                                tel.last_error = format_npu_error(e);
+                                std::fprintf(stderr, "[ally-fg-npud] NPU SR error (unloaded SR session; falling back to spatial): %s\n", tel.last_error.c_str());
                                 std::fflush(stderr);
                             }
                         }
@@ -2039,7 +2071,7 @@ int main(int argc, char** argv) {
                                                && (fg_slot.model_id == allyfg::MODEL_XDNA_VFI)
                                                && (sr_slot.in_w == allyfg::SR_IN_W && sr_slot.in_h == allyfg::SR_IN_H);
                             if (use_omni) {
-                                // Single-pass fused XDNA-Omni v1 (SR + 320x180 VFI in 1 NPU call!)
+                                // Single-pass fused XDNA-Omni v2 (SR + 320x180 VFI in 1 NPU call!)
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
                                     engine.process_omni_slot(sr_slot, fg_slot, c->conn_id);
@@ -2078,9 +2110,9 @@ int main(int argc, char** argv) {
                                     if (fg_conn_id == c->conn_id) fg_conn_id = 0;
                                     tel.sr_active = false;
                                     tel.state = "error";
-                                    tel.last_error = e.what();
+                                    tel.last_error = format_npu_error(e);
                                     write_stats(stats_path, tel);
-                                    std::fprintf(stderr, "[ally-fg-npud] XDNA-Omni error (unloaded for recovery): %s\n", e.what());
+                                    std::fprintf(stderr, "[ally-fg-npud] XDNA-Omni error (unloaded for recovery): %s\n", tel.last_error.c_str());
                                     std::fflush(stderr);
                                 }
                             } else {
@@ -2102,7 +2134,8 @@ int main(int argc, char** argv) {
                                         sr_slot.status = 2;
                                         sr_slot.ready = 0;
                                         tel.sr_active = false;
-                                        std::fprintf(stderr, "[ally-fg-npud] NPU SR error in SR+FG (unloaded SR; falling back to spatial): %s\n", e.what());
+                                        std::string msg = format_npu_error(e);
+                                        std::fprintf(stderr, "[ally-fg-npud] NPU SR error in SR+FG (unloaded SR; falling back to spatial): %s\n", msg.c_str());
                                         std::fflush(stderr);
                                     }
                                 } else {
@@ -2144,9 +2177,9 @@ int main(int argc, char** argv) {
                                     if (fg_conn_id == c->conn_id) fg_conn_id = 0;
                                     tel.sr_active = false;
                                     tel.state = "error";
-                                    tel.last_error = e.what();
+                                    tel.last_error = format_npu_error(e);
                                     write_stats(stats_path, tel);
-                                    std::fprintf(stderr, "[ally-fg-npud] NPU FG error (unloaded for recovery): %s\n", e.what());
+                                    std::fprintf(stderr, "[ally-fg-npud] NPU FG error (unloaded for recovery): %s\n", tel.last_error.c_str());
                                     std::fflush(stderr);
                                 }
                             }
@@ -2199,9 +2232,9 @@ int main(int argc, char** argv) {
                                 tel.fg_active = false;
                                 if (fg_conn_id == c->conn_id) fg_conn_id = 0;
                                 tel.state = "error";
-                                tel.last_error = e.what();
+                                tel.last_error = format_npu_error(e);
                                 write_stats(stats_path, tel);
-                                std::fprintf(stderr, "[ally-fg-npud] NPU error (unloaded for recovery): %s\n", e.what());
+                                std::fprintf(stderr, "[ally-fg-npud] NPU error (unloaded for recovery): %s\n", tel.last_error.c_str());
                                 std::fflush(stderr);
                             }
                         }

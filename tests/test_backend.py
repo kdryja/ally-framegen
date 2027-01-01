@@ -434,6 +434,58 @@ class TestDistroPortability(unittest.TestCase):
             self.assertFalse(plugin._benching)
             self.assertEqual(plugin._bench_result, "XDNA-VFI: 1.9 ms")
 
+    def test_read_proc_memlock_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            def write_limits(pid, val):
+                pdir = os.path.join(td, str(pid))
+                os.makedirs(pdir, exist_ok=True)
+                with open(os.path.join(pdir, "limits"), "w", encoding="utf-8") as f:
+                    f.write("Limit                     Soft Limit           Hard Limit           Units\n")
+                    f.write(f"Max locked memory         {val:<20} {val:<20} bytes\n")
+
+            write_limits(100, "unlimited")
+            write_limits(101, "8388608")
+            write_limits(102, "65536")
+            write_limits(103, "2147483648")
+
+            self.assertIsNone(plugin_main._read_proc_memlock_bytes(100, td))
+            self.assertEqual(plugin_main._read_proc_memlock_bytes(101, td), 8388608)
+            self.assertEqual(plugin_main._read_proc_memlock_bytes(102, td), 65536)
+            self.assertEqual(plugin_main._read_proc_memlock_bytes(103, td), 2147483648)
+            self.assertIsNone(plugin_main._read_proc_memlock_bytes(999, td))
+            self.assertIsNone(plugin_main._read_proc_memlock_bytes(0, td))
+            self.assertIsNone(plugin_main._read_proc_memlock_bytes(None, td))
+
+    def test_build_state_warns_on_low_daemon_memlock(self):
+        plugin = plugin_main.Plugin()
+        ok_npu = {"has_dev": True, "dev": "/dev/accel/accel0", "status": "ok", "hint": ""}
+        with (
+            mock.patch.object(plugin, "_daemon_running", return_value=(True, 4321)),
+            mock.patch.object(plugin_main, "_detect_npu", return_value=ok_npu),
+            mock.patch.object(plugin, "_has_runtime", return_value=True),
+            mock.patch.object(plugin, "_has_xdna_model", return_value=True),
+            mock.patch.object(plugin, "_has_sr_model", return_value=True),
+            mock.patch.object(plugin, "_has_omni_model", return_value=True),
+            mock.patch.object(plugin, "_read_stats", return_value={"state": "idle"}),
+            mock.patch.object(plugin, "_read_layer_stats", return_value={}),
+        ):
+            with mock.patch.object(plugin_main, "_read_proc_memlock_bytes", return_value=8 * 1024 * 1024):
+                st_low = plugin._build_state(None)
+                self.assertIn("8 MB", st_low["runtime"]["npu_hint"])
+                self.assertIn("90-ally-fg-memlock.conf", st_low["runtime"]["npu_hint"])
+
+            with mock.patch.object(plugin_main, "_read_proc_memlock_bytes", return_value=64 * 1024):
+                st_kb = plugin._build_state(None)
+                self.assertIn("64 KB", st_kb["runtime"]["npu_hint"])
+
+            with mock.patch.object(plugin_main, "_read_proc_memlock_bytes", return_value=None):
+                st_ok = plugin._build_state(None)
+                self.assertEqual(st_ok["runtime"]["npu_hint"], "")
+
+            with mock.patch.object(plugin_main, "_read_proc_memlock_bytes", return_value=128 * 1024 * 1024):
+                st_ok2 = plugin._build_state(None)
+                self.assertEqual(st_ok2["runtime"]["npu_hint"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

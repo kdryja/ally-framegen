@@ -5,13 +5,13 @@ AMD XDNA 2 NPU-powered **720p → 1080p temporal neural upscaling**, **2× / 3×
 Offloads both super-resolution and optical-flow frame generation onto the dedicated AMD XDNA 2 NPU instead of the iGPU, leaving the Radeon 890M/8060S free to render the game while lightweight Vulkan compute shaders composite upscaled and interpolated frames directly into the game's swapchain.
 
 All three bundled pure-`XINT8` models are trained from scratch and **100% MIT licensed**:
-- **`XDNA-Omni v1`** (`969 KB`) — runs **720p→1080p temporal neural SR + 320×180 16-ch optical-flow 2×/3×/4× VFI + learned HUD lock** in a **single NPU call** whenever both Upscaling and Frame Gen are enabled.
+- **`XDNA-Omni v2`** (`969 KB`) — perceptual + anti-shimmer fine-tuned single-pass model running **720p→1080p temporal neural SR + 320×180 16-ch optical-flow 2×/3×/4× VFI + learned HUD lock** in a **single NPU call** whenever both Upscaling and Frame Gen are enabled.
 - **`XDNA-TSR-1.5x v2`** (`308 KB`) — standalone temporal neural 720p→1080p upscaler when Upscaling is enabled without Frame Gen.
 - **`XDNA-VFI v1`** (`1.24 MB`) — standalone 2×/3×/4× optical-flow frame generator when Frame Gen is enabled without Upscaling.
 
 ## Highlights
 
-- **Single-pass fused `XDNA-Omni v1`:** 972K-param, `969 KB` pure power-of-two `XINT8` model (`640×360` S2D input → `1080p` temporal SR residual + `320×180` 16-ch flow/logits/HUD) compiled to **1 single AIE2P subgraph (220 nodes, 0 CPU fallback)** at `8.55 ms` NPU (`14.4 ms` in-game @ 21 W APU — **38% faster** than running SR + FG sequentially, with **+56% more flow pixels**).
+- **Single-pass fused `XDNA-Omni v2`:** 972K-param, `969 KB` pure power-of-two `XINT8` model (`640×360` S2D input → `1080p` temporal SR residual + `320×180` 16-ch flow/logits/HUD) compiled to **1 single AIE2P subgraph (220 nodes, 0 CPU fallback)** at `~8.6–9.2 ms` NPU (`14.4 ms` in-game @ 21 W APU — **38% faster** than running SR + FG sequentially, with **+56% more flow pixels**, and **`-45.9%` DISTS / `-15.5%` temporal shimmer** vs Catmull-Rom).
 - **Independent or combined toggles:** Flip **NPU Upscaling** (`720p → 1080p`), **Frame Generation** (`2× / 3× / 4×`), or both live mid-game in Decky QAM with zero restart.
 - **Zero Steam launch options:** `libally_fg_vk.so` registers as a user-local Vulkan implicit layer, automatically detects Steam games (`SteamAppId` / `SteamGameId`), and passes through cleanly for Gamescope, Steam UI, desktop apps, media players, and games using `lsfg-vk`.
 - **Zero-drain async SR & FG pipelines:** 4-tap joint bilateral edge-aware flow upsampling, learned static HUD/crosshair lock, quadratic 3×/4× motion curvature, and HDR10 (`A2B10G10R10` / `RGBA16F`) + SDR (`RGBA8`) SPIR-V shaders.
@@ -27,12 +27,12 @@ Measured on **ROG Xbox Ally X20** (Ryzen AI Z2 Extreme, `6×8` AIE2P, Linux `amd
 | **`XDNA-VFI v1`** (FG-only) | `256×144` 16ch flow | **`5.80` / `6.65 ms`** (`150.3 FPS`) | **`9.1 – 9.9 ms`** (17 W) | **`~90 base FPS`** |
 | **`XDNA-TSR-1.5x v2`** (SR-only) | `720p → 1080p` SR | **`~7.4 – 8.0 ms`** (`~110 FPS`) | **`~12.4 ms`** (21 W) | **`~70+ FPS`** |
 | Sequential `TSR + VFI` *(old)* | `720p→1080p` + `256×144` | `~13.8` / `~15.9 ms` (`~63 FPS`) | `~23.1 ms` (`26.6 ms` tot.) | `~38 base FPS` |
-| **`XDNA-Omni v1`** *(fused SR + FG)* | **`720p→1080p` + `320×180`** | **`8.55` / `9.88 ms`** (`101.2 FPS`) | **`14.4 ms`** (`17.0 ms` tot., 21 W) | **`~59 base / 118 FPS 2×`** |
+| **`XDNA-Omni v2`** *(fused SR + FG)* | **`720p→1080p` + `320×180`** | **`8.55 – 9.20` / `9.88 ms`** (`101–106 FPS`) | **`14.4 ms`** (`17.0 ms` tot., 21 W) | **`~59 base / 118 FPS 2×`** |
 
-*Live in-game test in **Abiotic Factor** (UE5 DX12, `1280×720 → 1920×1080`, `21 W` APU): **`38.5–40.3 → 77–81 FPS`** (`2.00×` pacing, `14.4 ms` single-pass NPU, `237 ms` warm load).*
+*Live in-game test in **Abiotic Factor** (UE5 DX12, `1280×720 → 1920×1080`, `21 W` APU): **`38.5–40.3 → 77–81 FPS`** (`2.00×` pacing, `14.4 ms` single-pass NPU, `237–463 ms` warm load).*
 
 Validation accuracy of the bundled pure `XINT8` models (reproducible training code in [`train/`](train/README.md), [`train_sr/`](train_sr/), and [`train_omni/`](train_omni/)):
-- **`XDNA-Omni v1`** (`xdna_omni_v1_640x360_int8.onnx`, 42 BF16 FP + 14 XINT8 QAT epochs): **PC Games SR** `38.09 dB` (`+1.90 dB` vs bicubic, shimmer `-13.5%`), **REDS SR** `34.34 dB` (`+1.88 dB`), **1080p 2×/3×/4× VFI** `30.13 dB` / `0.8832` SSIM (`-0.02 dB` vs FP).
+- **`XDNA-Omni v2`** (`xdna_omni_v1_640x360_int8.onnx`, perceptual `DISTS + VGG + Log-rFFT + Flow-Warped Anti-Boiling` fine-tune + Clamped-STE frozen-scale `XINT8` QAT): **PC Games SR** `38.35 dB` (`+2.16 dB` vs Catmull-Rom, `DISTS 0.0398` / `-45.9%` vs CR, shimmer `-15.5%`), **REDS 120fps SR** `34.61 dB` (`+2.16 dB`, `DISTS 0.0493` / `-47.0%`, shimmer `-19.4%`), **1080p 2×/3×/4× VFI** `30.13 dB` (VFI-on-SR `29.02 dB`).
 - **`XDNA-VFI v1`** (`xdna_vfi_v1_int8.onnx`, 65 FP + 23 QAT epochs): **Vimeo-90K (2×)** `34.77 dB` / `0.9635` SSIM, **1080p 7-frame (2×/3×/4×)** `31.07 dB` / `0.9016` SSIM.
 
 ## Requirements & Distro Setup
@@ -45,7 +45,7 @@ Validation accuracy of the bundled pure `XINT8` models (reproducible training co
 | Distro | Status | Notes |
 |---|---|---|
 | **CachyOS Handheld Edition** | Works out of the box | Ships kernel ≥6.14, `amdxdna`, `amdnpu` firmware, and IOMMU enabled. |
-| **Bazzite / Fedora** | Works out of the box | Verify `ls /dev/accel/accel0`. If missing, avoid broken `linux-firmware 20260221-1` (`ujust update` to a newer image) and ensure you haven't blacklisted `amdxdna`. |
+| **Bazzite / Fedora** | Works out of the box | Verify `ls /dev/accel/accel0`. If missing, avoid broken `linux-firmware 20260221-1` (`ujust update` to a newer image) and ensure you haven't blacklisted `amdxdna`. If the plugin warns about low `RLIMIT_MEMLOCK` (`8 MB`), raise `memlock` to `unlimited` in `/etc/security/limits.d/90-ally-fg-memlock.conf` and reboot. |
 | **Official SteamOS 3.8 / 3.9+** | One-time boot flag fix | SteamOS ships `amdxdna.ko` + `amdnpu` firmware, **but** Valve hardcodes `amd_iommu=off` in `/etc/default/grub-steamos`. Run the 1-line helper below & reboot. |
 | **Official SteamOS 3.7** | Update required | Ships kernel 6.11 (`linux-neptune-611`), which lacks `amdxdna`. Update to **SteamOS 3.8 / 3.9 Stable** first (`Settings → System → Update`). |
 
@@ -92,7 +92,7 @@ sudo ./install.sh
 3. Toggle what you want (reloads live with zero restart, saved per-game in `~/.config/ally-fg/config.ini`):
    - **NPU Upscaling (`720p → 1080p`):** Set the game to **`1280×720`** (in-game or in Steam → Properties → General → Game Resolution) so the layer upscales `720p → 1080p` on the NPU.
    - **Frame Generation (`2×` / `3×` / `4×`):** Works at any resolution.
-   - **Both enabled together:** Automatically switches to single-pass **`XDNA-Omni v1`** (`720p → 1080p` neural SR + `320×180` optical-flow FG in one NPU pass).
+   - **Both enabled together:** Automatically switches to single-pass **`XDNA-Omni v2`** (`720p → 1080p` neural SR + `320×180` optical-flow FG in one NPU pass).
 
 ### Environment overrides
 
@@ -112,7 +112,7 @@ Steam Game (Vulkan / DXVK / vkd3d-proton inside pressure-vessel)
             ▼
 ally-fg-npud  (host systemd --user daemon, inherits PAM RLIMIT_MEMLOCK)
   └─ AMD XRT 2.26 + Ryzen AI 1.9 VitisAIExecutionProvider (/dev/accel/accel0)
-       ├─ XDNA-Omni v1 (xdna_omni_v1_640x360_int8.onnx — fused SR+FG, 1 IPU subgraph, opt_level=3)
+       ├─ XDNA-Omni v2 (xdna_omni_v1_640x360_int8.onnx — fused SR+FG, 1 IPU subgraph, opt_level=3)
        ├─ XDNA-TSR-1.5x v2 (xdna_tsr_15x_640x360_int8.onnx — standalone SR, 1 IPU subgraph, opt_level=3)
        └─ XDNA-VFI v1 (xdna_vfi_v1_int8.onnx — standalone FG, 1 IPU subgraph, opt_level=2)
 ```
@@ -121,7 +121,7 @@ ally-fg-npud  (host systemd --user daemon, inherits PAM RLIMIT_MEMLOCK)
 
 - **Zero-host-QDQ `XINT8` compilation:** All three NPU models take signed `INT8` inputs and output signed `INT8` residuals/flows directly, eliminating host CPU FP32↔INT8 QDQ overhead. Compiled on first load with VAIP `target=X2` and content-hashed `cache_key` (`~3.2 s` cold compile, `~230–490 ms` warm load).
 - **`pressure-vessel` compatibility:** Steam's container runtime mounts a private `tmpfs` over `/run/user/$UID`, so IPC sockets and telemetry live in `~/.local/share/ally-fg/` (bind-mounted read-write) and `libally_fg_vk.so` statically links `libstdc++`/`libgcc` to avoid container C++ runtime conflicts.
-- **DMA `RLIMIT_MEMLOCK`:** Decky's `plugin_loader.service` runs with systemd's 8 MB default memlock limit, which breaks `amdxdna`'s 64 MB locked DMA `mmap`. Running `ally-fg-npud` via `systemd --user` inherits PAM's memlock limit cleanly.
+- **DMA `RLIMIT_MEMLOCK`:** `amdxdna` requires ≥64 MB locked DMA memory (`mmap(..., MAP_LOCKED)`). Decky's `plugin_loader.service` has an 8 MB limit, so `ally-fg-npud` runs via `systemd --user` to inherit PAM limits, and both the daemon and Decky UI proactively inspect `/proc/<pid>/limits` to warn if the host's PAM memlock limit is below 64 MB.
 
 ## Building from Source
 
@@ -144,7 +144,7 @@ See [`train/`](train/README.md), [`train_sr/`](train_sr/), and [`train_omni/`](t
 
 ## Credits & Licenses
 
-- Plugin, Vulkan implicit layer, Linux NPU daemon, and all **`XDNA-Omni v1` / `XDNA-TSR-1.5x` / `XDNA-VFI v1` architectures, training code, and bundled `.onnx` weights**: **MIT License** ([LICENSE](LICENSE)).
+- Plugin, Vulkan implicit layer, Linux NPU daemon, and all **`XDNA-Omni v2` / `XDNA-TSR-1.5x` / `XDNA-VFI v1` architectures, training code, and bundled `.onnx` weights**: **MIT License** ([LICENSE](LICENSE)).
 - Original 4-tap softmax optical-flow composite shader concept inspired by [`sdil87/ally-fg`](https://github.com/sdil87/ally-fg) (MIT License).
 - AMD XRT and Ryzen AI 1.9 runtime libraries are downloaded directly from AMD for personal use on AMD XDNA 2 hardware.
 - Khronos Vulkan headers in `third_party/include/` are licensed under Apache-2.0 / MIT.

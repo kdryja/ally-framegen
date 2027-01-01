@@ -126,7 +126,9 @@ function statusSummary(st, game, isBenching) {
     const srTag = ls.sr_active && ls.lr_h && ls.hr_h ? `${ls.lr_h}p→${ls.hr_h}p` : null;
     const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && ls.lr_w && ls.lr_h;
     const s = st.stats || {};
-    if (s.state === "error" && s.error) return `Error: ${s.error}`;
+    if (s.state === "error" && s.error) {
+        return /memlock/i.test(s.error) ? "Low memlock limit" : "NPU error (see below)";
+    }
     if (s.state === "active" && s.app && s.fg_active) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
@@ -283,11 +285,13 @@ function Content() {
     const ls = st.layer_stats || {};
     const ready = !!rt.ready;
     const controlsDisabled = !ready || staleGame;
-    const isActive = (st.stats && st.stats.state === "active" && st.stats.fg_active) || !!ls.sr_active;
+    const npuErr = (st.stats && st.stats.state === "error" && st.stats.error) ? st.stats.error : null;
+    const isActive = !npuErr && ((st.stats && st.stats.state === "active" && st.stats.fg_active) || !!ls.sr_active);
     const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && !!ls.lr_w && !!ls.lr_h;
-    const activeColor = err || rt.install_error
+    const activeColor = err || rt.install_error || npuErr
         ? "#ff6b6b"
         : (srWaitingRes && !isActive ? "#f5c542" : (isActive ? "#58f287" : undefined));
+    const showHint = !!(rt.npu_hint && !(npuErr && /memlock/i.test(npuErr) && /memlock/i.test(rt.npu_hint)));
 
     const srBackendLabel = (st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active)
         ? "XDNA-Omni NPU"
@@ -304,9 +308,10 @@ function Content() {
         h(DFL.PanelSection, { title: game.id ? game.name : "Global Defaults" },
             row("status", h(DFL.Field, { label: "Status", focusable: true },
                 h("span", { style: activeColor ? { color: activeColor } : undefined }, statusSummary(st, game, isBenching)))),
-            err ? row("err", h("div", { style: { fontSize: "11px", color: "#ff6b6b" } }, err)) : null,
-            rt.install_error ? row("ierr", h("div", { style: { fontSize: "11px", color: "#ff6b6b" } }, rt.install_error)) : null,
-            rt.npu_hint ? row("npu_hint", h("div", { style: { fontSize: "11px", color: "#f5c542", lineHeight: "1.35" } }, rt.npu_hint)) : null,
+            npuErr ? row("npu_err", h("div", { style: { fontSize: "11px", color: "#ff6b6b", lineHeight: "1.35", wordBreak: "break-word" } }, npuErr)) : null,
+            err ? row("err", h("div", { style: { fontSize: "11px", color: "#ff6b6b", wordBreak: "break-word" } }, err)) : null,
+            rt.install_error ? row("ierr", h("div", { style: { fontSize: "11px", color: "#ff6b6b", wordBreak: "break-word" } }, rt.install_error)) : null,
+            showHint ? row("npu_hint", h("div", { style: { fontSize: "11px", color: "#f5c542", lineHeight: "1.35", wordBreak: "break-word" } }, rt.npu_hint)) : null,
             !ready && !rt.installing && rt.has_npu_dev && rt.npu_status === "ok"
                 ? row("install", h(DFL.ButtonItem, {
                     layout: "below",

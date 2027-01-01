@@ -715,6 +715,29 @@ def _parse_systemd_show_props(stdout):
     return props
 
 
+def _read_proc_memlock_bytes(pid, proc_root="/proc"):
+    """Read soft RLIMIT_MEMLOCK in bytes from /proc/<pid>/limits. Returns None if unlimited or unreadable."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 1:
+        return None
+    try:
+        with open(os.path.join(proc_root, str(pid_int), "limits"), "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("Max locked memory"):
+                    rest = line[len("Max locked memory"):].strip().split()
+                    if not rest:
+                        return None
+                    if rest[0].lower() == "unlimited":
+                        return None
+                    return int(rest[0])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 class Plugin:
     def __init__(self):
         self._proc = None
@@ -951,6 +974,16 @@ class Plugin:
         running, pid = self._daemon_running()
         npu = _detect_npu()
         has_npu = bool(npu["has_dev"])
+        npu_hint = npu["hint"]
+        if running and pid > 1 and npu["status"] == "ok" and not npu_hint:
+            ml = _read_proc_memlock_bytes(pid)
+            if ml is not None and ml < 64 * 1024 * 1024:
+                ml_str = f"{ml // (1024 * 1024)} MB" if ml >= 1024 * 1024 else f"{ml // 1024} KB"
+                npu_hint = (
+                    f"NPU daemon RLIMIT_MEMLOCK is only {ml_str} (need ≥64 MB for amdxdna DMA). "
+                    "Fix: add '* soft memlock unlimited' and '* hard memlock unlimited' to "
+                    "/etc/security/limits.d/90-ally-fg-memlock.conf and reboot."
+                )
         has_rt = self._has_runtime()
         has_xdna = self._has_xdna_model()
         has_sr = self._has_sr_model()
@@ -982,7 +1015,7 @@ class Plugin:
                 "ready": has_npu and npu["status"] == "ok" and has_rt and has_models,
                 "has_npu_dev": has_npu,
                 "npu_status": npu["status"],
-                "npu_hint": npu["hint"],
+                "npu_hint": npu_hint,
                 "has_runtime": has_rt,
                 "has_models": has_models,
                 "has_xdna_model": has_xdna,
