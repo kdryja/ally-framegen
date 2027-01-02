@@ -362,16 +362,19 @@ public:
         sr_in_flight_ = false;
         in_flight_op_ = 0;
         in_flight_is_2x_ = false;
+        in_flight_is_1440p_ = false;
         got_first_vfi_ = false;
         got_first_sr_ = false;
         got_first_omni_ = false;
         got_first_omni_2x_ = false;
+        got_first_omni_1440p_ = false;
         connect_epoch_++;
-        std::fprintf(stderr, "[ally-fg-vk] Connected to ally-fg-npud (%s) for '%s' (tsr=%s, omni=%s, omni2x=%s)\n",
+        std::fprintf(stderr, "[ally-fg-vk] Connected to ally-fg-npud (%s) for '%s' (tsr=%s, omni=%s, omni2x=%s, omni1440p=%s)\n",
                      spath.c_str(), app_name_.c_str(),
                      (reg->has_sr_model & allyfg::CAP_SR_TSR) ? "yes" : "no",
                      (reg->has_sr_model & allyfg::CAP_SR_OMNI) ? "yes" : "no",
-                     (reg->has_sr_model & allyfg::CAP_SR_OMNI_2X) ? "yes" : "no");
+                     (reg->has_sr_model & allyfg::CAP_SR_OMNI_2X) ? "yes" : "no",
+                     (reg->has_sr_model & allyfg::CAP_SR_OMNI_1440P) ? "yes" : "no");
         return true;
     }
 
@@ -380,10 +383,12 @@ public:
         sr_in_flight_ = false;
         in_flight_op_ = 0;
         in_flight_is_2x_ = false;
+        in_flight_is_1440p_ = false;
         got_first_vfi_ = false;
         got_first_sr_ = false;
         got_first_omni_ = false;
         got_first_omni_2x_ = false;
+        got_first_omni_1440p_ = false;
         if (shm_ && shm_ != MAP_FAILED) munmap(shm_, sizeof(allyfg::ShmRegion));
         shm_ = nullptr;
         if (shm_fd_ >= 0) close(shm_fd_);
@@ -398,13 +403,14 @@ public:
     bool has_tsr_model() const { return shm_ && (shm_->has_sr_model & allyfg::CAP_SR_TSR) != 0; }
     bool has_omni_model() const { return shm_ && (shm_->has_sr_model & allyfg::CAP_SR_OMNI) != 0; }
     bool has_omni_2x_model() const { return shm_ && (shm_->has_sr_model & allyfg::CAP_SR_OMNI_2X) != 0; }
+    bool has_omni_1440p_model() const { return shm_ && (shm_->has_sr_model & allyfg::CAP_SR_OMNI_1440P) != 0; }
     bool has_sr_or_omni_model() const { return has_tsr_model() || has_omni_model(); }
     bool has_in_flight() const { return in_flight_; }
     uint32_t in_flight_slot() const { return in_flight_slot_; }
     bool has_sr_in_flight() const { return sr_in_flight_; }
     uint32_t sr_in_flight_slot() const { return sr_in_flight_slot_; }
 
-    bool send_req(const allyfg::IpcReq& req, bool is_2x = false) {
+    bool send_req(const allyfg::IpcReq& req, bool is_2x = false, bool is_1440p = false) {
         if (sock_fd_ < 0) return false;
         const auto* p = reinterpret_cast<const uint8_t*>(&req);
         size_t sent = 0;
@@ -422,16 +428,19 @@ public:
             in_flight_slot_ = req.slot;
             in_flight_op_ = req.op;
             in_flight_is_2x_ = false;
+            in_flight_is_1440p_ = false;
         } else if (req.op == allyfg::OP_SR_PROCESS) {
             sr_in_flight_ = true;
             sr_in_flight_slot_ = req.slot;
             in_flight_op_ = req.op;
             in_flight_is_2x_ = is_2x;
+            in_flight_is_1440p_ = is_1440p;
         } else if (req.op == allyfg::OP_SR_FG_PROCESS) {
             in_flight_ = true;
             in_flight_slot_ = req.slot;
             in_flight_op_ = req.op;
             in_flight_is_2x_ = is_2x;
+            in_flight_is_1440p_ = is_1440p;
         }
         return true;
     }
@@ -440,19 +449,26 @@ public:
         if (sock_fd_ < 0) return false;
         const uint32_t op = in_flight_op_;
         const bool req_is_2x = in_flight_is_2x_;
+        const bool req_is_1440p = in_flight_is_1440p_;
         auto needs_load_budget = [&](uint32_t lm) -> bool {
             if (op == allyfg::OP_PROCESS) {
                 return !got_first_vfi_ || ((lm & allyfg::LOADED_VFI) == 0);
             } else if (op == allyfg::OP_SR_PROCESS) {
+                if (req_is_1440p) {
+                    return !got_first_omni_1440p_ || ((lm & allyfg::LOADED_OMNI_1440P) == 0);
+                }
                 if (req_is_2x) {
                     return !got_first_omni_2x_ || ((lm & allyfg::LOADED_OMNI_2X) == 0);
                 }
                 return !got_first_sr_ || ((lm & allyfg::LOADED_TSR) == 0);
             } else if (op == allyfg::OP_SR_FG_PROCESS) {
+                if (req_is_1440p && has_omni_1440p_model()) {
+                    return !got_first_omni_1440p_ || ((lm & allyfg::LOADED_OMNI_1440P) == 0);
+                }
                 if (req_is_2x && has_omni_2x_model()) {
                     return !got_first_omni_2x_ || ((lm & allyfg::LOADED_OMNI_2X) == 0);
                 }
-                const bool omni_expected = !req_is_2x && has_omni_model();
+                const bool omni_expected = !req_is_1440p && !req_is_2x && has_omni_model();
                 bool loaded = false;
                 if (omni_expected) {
                     loaded = ((lm & allyfg::LOADED_OMNI) != 0);
@@ -485,8 +501,10 @@ public:
         sr_in_flight_ = false;
         in_flight_op_ = 0;
         in_flight_is_2x_ = false;
+        in_flight_is_1440p_ = false;
         if (resp.status == 0) {
             if (op == allyfg::OP_PROCESS)            got_first_vfi_ = true;
+            else if (req_is_1440p)                   got_first_omni_1440p_ = true;
             else if (req_is_2x)                      got_first_omni_2x_ = true;
             else if (op == allyfg::OP_SR_PROCESS)    got_first_sr_ = true;
             else if (op == allyfg::OP_SR_FG_PROCESS) got_first_omni_ = true;
@@ -579,10 +597,12 @@ private:
     uint32_t sr_in_flight_slot_ = 0;
     uint32_t in_flight_op_ = 0;
     bool in_flight_is_2x_ = false;
+    bool in_flight_is_1440p_ = false;
     bool got_first_vfi_ = false;
     bool got_first_sr_ = false;
     bool got_first_omni_ = false;
     bool got_first_omni_2x_ = false;
+    bool got_first_omni_1440p_ = false;
     uint64_t connect_epoch_ = 0;
     bool has_tried_ = false;
     bool logged_conn_err_ = false;
@@ -1519,6 +1539,7 @@ struct SwapchainState {
     VkDeviceSize sr_res_buf_sz = 0;
     bool sr_npu_cap_ready = false;
     bool sr_is_2x = false;
+    bool sr_is_1440p = false;
     uint32_t sr_cap_w = 0;
     uint32_t sr_cap_h = 0;
     uint32_t sr_cap_bytes = 0;
@@ -1588,6 +1609,7 @@ struct SwapchainState {
     struct AsyncNpuJob {
         bool is_sr_fg = false;
         bool is_2x = false;
+        bool is_1440p = false;
         bool copy_down = false;
         uint32_t cap_idx = 0;
         uint32_t shm_slot = 0;
@@ -1777,7 +1799,7 @@ struct SwapchainState {
         auto ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         const char* sr_backend_str = sr_using_npu
-            ? (sr_is_2x ? "xdna_omni_2x" : "xdna_tsr_15x")
+            ? (sr_is_1440p ? "xdna_omni_1440p" : (sr_is_2x ? "xdna_omni_2x" : "xdna_tsr_15x"))
             : "catmull_rcas";
         f << "{\"ts\":" << ts
           << ",\"pid\":" << getpid()
@@ -1906,21 +1928,27 @@ struct SwapchainState {
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
             return fail_sr();
 
-        // Allocate NPU residual SSBO (6.2 MB for any 16:9 sub-1080p -> 1920x1080 geometry; tiny 256B stub otherwise).
-        // Routes <=648p (e.g. Steam's 1024x576, 960x540, 800x450, 640x360) -> XDNA-Omni Performance (960x540 NPU input)
-        // and >648p (e.g. 1280x720, 1366x768, 1600x900) -> XDNA-Omni Quality / XDNA-TSR (1280x720 NPU input).
+        // Allocate NPU residual SSBO:
+        //   - 1920x1080 target (6.22 MB): <=648p -> XDNA-Omni Performance (960x540), >648p -> Quality / TSR (1280x720)
+        //   - 2560x1440 target (11.06 MB): 540p..1080p 16:9 -> XDNA-Omni 1440p (1280x720 -> 4x4 2560x1440)
+        //   - tiny 256B stub otherwise (falls back to spatial Catmull-Rom + RCAS)
         const bool is_1080p_hr = (extent.width == 1920u && extent.height == 1080u);
-        const bool is_16_9_lr  = (lr_extent.width >= 640u && lr_extent.height >= 360u
-                               && lr_extent.height < 1080u
-                               && std::llabs(static_cast<long long>(lr_extent.width) * 9LL
-                                           - static_cast<long long>(lr_extent.height) * 16LL)
-                                  <= static_cast<long long>(lr_extent.height));
-        const bool is_npu_sr_geom = is_1080p_hr && is_16_9_lr;
-        sr_is_2x = is_npu_sr_geom && (lr_extent.height <= 648u);
+        const bool is_1440p_hr = (extent.width == 2560u && extent.height == 1440u);
+        const bool is_16_9_aspect = std::llabs(static_cast<long long>(lr_extent.width) * 9LL
+                                             - static_cast<long long>(lr_extent.height) * 16LL)
+                                    <= static_cast<long long>(lr_extent.height);
+        const bool is_1080p_npu = is_1080p_hr && is_16_9_aspect
+                               && lr_extent.width >= 640u && lr_extent.height >= 360u && lr_extent.height < 1080u;
+        const bool is_1440p_npu = is_1440p_hr && is_16_9_aspect
+                               && lr_extent.width >= 960u && lr_extent.height >= 540u && lr_extent.height < 1440u;
+        const bool is_npu_sr_geom = is_1080p_npu || is_1440p_npu;
+        sr_is_1440p = is_1440p_npu;
+        sr_is_2x = is_1080p_npu && (lr_extent.height <= 648u);
         sr_cap_w = is_npu_sr_geom ? (sr_is_2x ? allyfg::SR2X_IN_W : allyfg::SR_IN_W) : 0u;
         sr_cap_h = is_npu_sr_geom ? (sr_is_2x ? allyfg::SR2X_IN_H : allyfg::SR_IN_H) : 0u;
         sr_cap_bytes = sr_cap_w * sr_cap_h * 4u;
-        const VkDeviceSize res_buf_sz = is_npu_sr_geom ? allyfg::SR_OUT_BYTES : 256u;
+        const VkDeviceSize res_buf_sz = sr_is_1440p ? allyfg::SR1440_OUT_BYTES
+                                      : (is_npu_sr_geom ? allyfg::SR_OUT_BYTES : 256u);
         sr_res_buf_sz = res_buf_sz;
         if (!sr_res_buf.create(d, res_buf_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false))
             return fail_sr();
@@ -2402,6 +2430,7 @@ struct SwapchainState {
         sr_out_img.destroy(d);
         sr_npu_cap_ready = false;
         sr_is_2x = false;
+        sr_is_1440p = false;
         sr_cap_w = 0;
         sr_cap_h = 0;
         sr_cap_bytes = 0;
@@ -2452,12 +2481,12 @@ struct SwapchainState {
                         auto& sslot = shm->sr_slots[job.shm_slot];
                         sslot.seq = job.seq;
                         sslot.gen = job.gen;
-                        sslot.flags = 0;
+                        sslot.flags = job.is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u;
                         sslot.in_w = job.sr_cap_w;
                         sslot.in_h = job.sr_cap_h;
                         std::memcpy(sslot.in_pixels, job.sr_src, job.sr_cap_bytes);
                     }
-                    if (ipc->send_req(job.req, job.is_2x)) {
+                    if (ipc->send_req(job.req, job.is_2x, job.is_1440p)) {
                         allyfg::IpcResp resp{};
                         if (ipc->wait_resp(resp, 350)) {
                             resp_ok = true;
@@ -2660,7 +2689,7 @@ struct SwapchainState {
     void update_descriptors(size_t slot_a, size_t slot_b, uint32_t out_model_id) {
         auto& d = *dev;
         const bool is_omni2x = (out_model_id == allyfg::MODEL_XDNA_OMNI_2X);
-        const bool is_omni   = (out_model_id == allyfg::MODEL_XDNA_OMNI);
+        const bool is_omni   = (out_model_id == allyfg::MODEL_XDNA_OMNI || out_model_id == allyfg::MODEL_XDNA_OMNI_1440P);
         VkImageView va = is_omni2x ? flow_a_omni2x.view   : (is_omni ? flow_a_omni.view   : flow_a_xv.view);
         VkImageView vb = is_omni2x ? flow_b_omni2x.view   : (is_omni ? flow_b_omni.view   : flow_b_xv.view);
         VkImageView vc = is_omni2x ? c_logits_omni2x.view : (is_omni ? c_logits_omni.view : c_logits_xv.view);
@@ -2796,7 +2825,9 @@ struct SwapchainState {
             size_t ring_prev_idx = 0;
 
             const bool has_sr_for_res = ipc && ipc->ensure_connected()
-                                      && (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_tsr_model());
+                                      && (sr_is_1440p ? ipc->has_omni_1440p_model()
+                                                      : (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_tsr_model()));
+            const size_t sr_copy_bytes = sr_is_1440p ? allyfg::SR1440_OUT_BYTES : allyfg::SR_OUT_BYTES;
             if (virtual_sr && x11_display_num >= 1u && ipc && ipc->ensure_connected() && !ipc->has_sr_in_flight() && !ipc->has_in_flight()) {
                 sync_touch_scale(true);
             }
@@ -2914,7 +2945,7 @@ struct SwapchainState {
                                 if (shm) {
                                     const auto& prev_s = shm->sr_slots[ps];
                                     if (prev_s.ready && prev_s.status == 0) {
-                                        std::memcpy(sr_res_buf.mapped, prev_s.out_res_i8, allyfg::SR_OUT_BYTES);
+                                        std::memcpy(sr_res_buf.mapped, prev_s.out_res_i8, sr_copy_bytes);
                                         has_npu_res = true;
                                         if (prev_s.npu_ms > 0.0f) {
                                             est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? prev_s.npu_ms : (est_sr_npu_ms * 0.85f + prev_s.npu_ms * 0.15f);
@@ -2936,13 +2967,13 @@ struct SwapchainState {
                                 auto& slot = shm->sr_slots[fire_slot];
                                 slot.seq = fire_sk + 1;
                                 slot.gen = gen_id;
-                                slot.flags = 0; // sr_cap_imgs is RGBA8
+                                slot.flags = sr_is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u; // sr_cap_imgs is RGBA8
                                 slot.in_w = sr_cap_w;
                                 slot.in_h = sr_cap_h;
                                 std::memcpy(slot.in_pixels, sr_in_stages[cap_prev].mapped, sr_cap_bytes);
 
                                 allyfg::IpcReq req{allyfg::OP_SR_PROCESS, fire_slot, est_real_fps, est_out_fps, 1u, 1u};
-                                (void)ipc->send_req(req, sr_is_2x);
+                                (void)ipc->send_req(req, sr_is_2x, sr_is_1440p);
                             }
                         }
                     }
@@ -3029,20 +3060,20 @@ struct SwapchainState {
                         auto& slot = shm->sr_slots[curr_sr_slot];
                         slot.seq = sk + 1;
                         slot.gen = gen_id;
-                        slot.flags = 0; // sr_cap_imgs is RGBA8
+                        slot.flags = sr_is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u; // sr_cap_imgs is RGBA8
                         slot.in_w = sr_cap_w;
                         slot.in_h = sr_cap_h;
                         std::memcpy(slot.in_pixels, sr_in_stages[0].mapped, sr_cap_bytes);
 
                         allyfg::IpcReq req{allyfg::OP_SR_PROCESS, curr_sr_slot, est_real_fps, est_out_fps, 1u, 1u};
-                        if (ipc->send_req(req, sr_is_2x)) {
+                        if (ipc->send_req(req, sr_is_2x, sr_is_1440p)) {
                             allyfg::IpcResp resp{};
                             if (ipc->wait_resp(resp, 350)) {
                                 shm = ipc->shm();
                                 if (shm) {
                                     const auto& cur_s = shm->sr_slots[curr_sr_slot];
                                     if (cur_s.ready && cur_s.status == 0) {
-                                        std::memcpy(sr_res_buf.mapped, cur_s.out_res_i8, allyfg::SR_OUT_BYTES);
+                                        std::memcpy(sr_res_buf.mapped, cur_s.out_res_i8, sr_copy_bytes);
                                         has_npu_res = true;
                                         if (cur_s.npu_ms > 0.0f) {
                                             est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? cur_s.npu_ms : (est_sr_npu_ms * 0.85f + cur_s.npu_ms * 0.15f);
@@ -3100,7 +3131,8 @@ struct SwapchainState {
                               | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u)
                               | (has_npu_res ? 4u : 0u)
                               | (srgb_sc ? 8u : 0u)
-                              | ((has_npu_res && sr_is_2x) ? 16u : 0u);
+                              | ((has_npu_res && sr_is_2x) ? 16u : 0u)
+                              | ((has_npu_res && sr_is_1440p) ? 32u : 0u);
             SrPushConstants spc{
                 static_cast<float>(lr_extent.width),
                 static_cast<float>(lr_extent.height),
@@ -3340,8 +3372,11 @@ struct SwapchainState {
         bool present_prev_as_real = false;
         bool fg_sr_has_npu = false;
 
-        const bool has_srfg_for_res = sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_sr_or_omni_model();
-        const bool use_fused_omni   = sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_omni_model();
+        const bool has_srfg_for_res = sr_is_1440p ? ipc->has_omni_1440p_model()
+                                                  : (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_sr_or_omni_model());
+        const bool use_fused_omni   = sr_is_1440p ? ipc->has_omni_1440p_model()
+                                                  : (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_omni_model());
+        const size_t fg_sr_copy_bytes = sr_is_1440p ? allyfg::SR1440_OUT_BYTES : allyfg::SR_OUT_BYTES;
         const bool want_npu_sr_fg = virtual_sr && cfg.upscale_npu && sr_npu_cap_ready
                                  && has_srfg_for_res && (shm != nullptr);
         const bool async_npu_sr_fg = want_npu_sr_fg && cfg.async_npu;
@@ -3358,7 +3393,9 @@ struct SwapchainState {
             const auto& fslot = reg->slots[slot_idx];
             if (!fslot.ready || fslot.scene_cut || fslot.is_static || fslot.status != 0) return false;
             const bool out_is_omni2x = (fslot.out_model_id == allyfg::MODEL_XDNA_OMNI_2X && fslot.out_planes >= 4u);
-            const bool out_is_omni   = (fslot.out_model_id == allyfg::MODEL_XDNA_OMNI    && fslot.out_planes >= 4u);
+            const bool out_is_omni   = ((fslot.out_model_id == allyfg::MODEL_XDNA_OMNI
+                                      || fslot.out_model_id == allyfg::MODEL_XDNA_OMNI_1440P)
+                                      && fslot.out_planes >= 4u);
             const uint32_t fw = out_is_omni2x ? allyfg::OMNI2X_OUT_W : (out_is_omni ? allyfg::OMNI_OUT_W : allyfg::XV_OUT_W);
             const uint32_t fh = out_is_omni2x ? allyfg::OMNI2X_OUT_H : (out_is_omni ? allyfg::OMNI_OUT_H : allyfg::XV_OUT_H);
             if (fslot.out_w != fw || fslot.out_h != fh) return false;
@@ -3366,7 +3403,7 @@ struct SwapchainState {
             if (total_f16_bytes > allyfg::MAX_OUT_F16_COUNT * sizeof(uint16_t)) return false;
             std::memcpy(flow_stage.mapped, fslot.out_pack_f16, total_f16_bytes);
             flow_out_model_id = out_is_omni2x ? allyfg::MODEL_XDNA_OMNI_2X
-                              : (out_is_omni  ? allyfg::MODEL_XDNA_OMNI : allyfg::MODEL_XDNA_VFI);
+                              : (out_is_omni  ? fslot.out_model_id : allyfg::MODEL_XDNA_VFI);
             flow_out_planes = allyfg::XV_PLANES;
             return true;
         };
@@ -3463,7 +3500,8 @@ struct SwapchainState {
                               | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u)
                               | (fg_sr_has_npu ? 4u : 0u)
                               | ((is_srgb_format(sc_format) || sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 0u)
-                              | ((fg_sr_has_npu && sr_is_2x) ? 16u : 0u);
+                              | ((fg_sr_has_npu && sr_is_2x) ? 16u : 0u)
+                              | ((fg_sr_has_npu && sr_is_1440p) ? 32u : 0u);
             SrPushConstants spc{
                 static_cast<float>(lr_extent.width),
                 static_cast<float>(lr_extent.height),
@@ -3603,7 +3641,7 @@ struct SwapchainState {
                 if (want_npu_sr_fg) {
                     const auto& ps = shm->sr_slots[feeder_res_slot];
                     if (k >= 1 && ps.ready && ps.status == 0) {
-                        std::memcpy(sr_res_buf.mapped, ps.out_res_i8, allyfg::SR_OUT_BYTES);
+                        std::memcpy(sr_res_buf.mapped, ps.out_res_i8, fg_sr_copy_bytes);
                         fg_sr_has_npu = true;
                         if (ps.npu_ms > 0.0f) {
                             est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? ps.npu_ms : (est_sr_npu_ms * 0.85f + ps.npu_ms * 0.15f);
@@ -3624,6 +3662,7 @@ struct SwapchainState {
             if (shm) {
                 next_job.is_sr_fg = want_npu_sr_fg;
                 next_job.is_2x = want_npu_sr_fg && sr_is_2x;
+                next_job.is_1440p = want_npu_sr_fg && sr_is_1440p;
                 next_job.copy_down = need_down_readback;
                 next_job.cap_idx = static_cast<uint32_t>(cap_cur);
                 next_job.shm_slot = curr_shm;
@@ -3670,20 +3709,20 @@ struct SwapchainState {
                     auto& sslot = shm->sr_slots[curr_shm];
                     sslot.seq = k + 1;
                     sslot.gen = gen_id;
-                    sslot.flags = 0;
+                    sslot.flags = sr_is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u;
                     sslot.in_w = sr_cap_w;
                     sslot.in_h = sr_cap_h;
                     std::memcpy(sslot.in_pixels, sr_in_stages[cap_cur].mapped, sr_cap_bytes);
 
                     allyfg::IpcReq req{allyfg::OP_SR_FG_PROCESS, curr_shm, est_real_fps, est_out_fps, cfg.multiplier, 1u};
-                    if (ipc->send_req(req, sr_is_2x)) {
+                    if (ipc->send_req(req, sr_is_2x, sr_is_1440p)) {
                         allyfg::IpcResp resp{};
                         if (ipc->wait_resp(resp, 350)) {
                             shm = ipc->shm();
                             if (shm) {
                                 const auto& cur_ss = shm->sr_slots[curr_shm];
                                 if (cur_ss.ready && cur_ss.status == 0) {
-                                    std::memcpy(sr_res_buf.mapped, cur_ss.out_res_i8, allyfg::SR_OUT_BYTES);
+                                    std::memcpy(sr_res_buf.mapped, cur_ss.out_res_i8, fg_sr_copy_bytes);
                                     fg_sr_has_npu = true;
                                     if (cur_ss.npu_ms > 0.0f) {
                                         est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? cur_ss.npu_ms : (est_sr_npu_ms * 0.85f + cur_ss.npu_ms * 0.15f);
@@ -3751,7 +3790,8 @@ struct SwapchainState {
                               | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u)
                               | (fg_sr_has_npu ? 4u : 0u)
                               | ((is_srgb_format(sc_format) || sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 0u)
-                              | ((fg_sr_has_npu && sr_is_2x) ? 16u : 0u);
+                              | ((fg_sr_has_npu && sr_is_2x) ? 16u : 0u)
+                              | ((fg_sr_has_npu && sr_is_1440p) ? 32u : 0u);
             SrPushConstants spc{
                 static_cast<float>(lr_extent.width),
                 static_cast<float>(lr_extent.height),
@@ -3834,7 +3874,9 @@ struct SwapchainState {
 
         if (n_interp > 0) {
             const bool out_is_omni2x = (flow_out_model_id == allyfg::MODEL_XDNA_OMNI_2X && flow_out_planes >= 4u);
-            const bool out_is_omni   = (flow_out_model_id == allyfg::MODEL_XDNA_OMNI    && flow_out_planes >= 4u);
+            const bool out_is_omni   = ((flow_out_model_id == allyfg::MODEL_XDNA_OMNI
+                                      || flow_out_model_id == allyfg::MODEL_XDNA_OMNI_1440P)
+                                      && flow_out_planes >= 4u);
             const uint32_t fw = out_is_omni2x ? allyfg::OMNI2X_OUT_W : (out_is_omni ? allyfg::OMNI_OUT_W : allyfg::XV_OUT_W);
             const uint32_t fh = out_is_omni2x ? allyfg::OMNI2X_OUT_H : (out_is_omni ? allyfg::OMNI_OUT_H : allyfg::XV_OUT_H);
             const VkDeviceSize plane_bytes = static_cast<VkDeviceSize>(fw) * fh * 4u * sizeof(uint16_t);

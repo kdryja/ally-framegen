@@ -520,6 +520,48 @@ class TestDistroPortability(unittest.TestCase):
                 self.assertTrue(st["runtime"]["has_omni_2x_model"])
                 self.assertTrue(st["runtime"]["ready"])
 
+    def test_omni_1440p_model_sync_and_target_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = os.path.join(td, "plugin")
+            mdir = os.path.join(td, "share_models")
+            os.makedirs(os.path.join(pdir, "models"), exist_ok=True)
+            os.makedirs(os.path.join(pdir, "bin"), exist_ok=True)
+            os.makedirs(mdir, exist_ok=True)
+            src_1440 = os.path.join(pdir, "models", plugin_main.OMNI_1440P_MODEL_FILE)
+            with open(src_1440, "wb") as f:
+                f.write(b"fake-omni-1440p-onnx")
+
+            plugin = plugin_main.Plugin()
+            ok_npu = {"has_dev": True, "dev": "/dev/accel/accel0", "status": "ok", "hint": ""}
+            with (
+                mock.patch.object(plugin_main, "PLUGIN_DIR", pdir),
+                mock.patch.object(plugin_main, "BIN_DIR", os.path.join(pdir, "bin")),
+                mock.patch.object(plugin_main, "MODELS_DIR", mdir),
+                mock.patch.object(plugin_main, "CONFIG_DIR", os.path.join(td, "cfg")),
+                mock.patch.object(plugin_main, "CONFIG_PATH", os.path.join(td, "cfg", "config.ini")),
+                mock.patch.object(plugin_main, "RUNTIME_LIB_DIR", os.path.join(td, "rt_lib")),
+                mock.patch.object(plugin_main, "_detect_npu", return_value=ok_npu),
+                mock.patch.object(plugin, "_daemon_running", return_value=(False, 0)),
+                mock.patch.object(plugin, "_has_runtime", return_value=True),
+                mock.patch.object(plugin, "_read_stats", return_value={}),
+                mock.patch.object(plugin, "_read_layer_stats", return_value={}),
+            ):
+                self.assertFalse(plugin._has_omni_1440p_model())
+                plugin._sync_bundled_assets()
+                self.assertTrue(plugin._has_omni_1440p_model())
+                self.assertTrue(plugin._has_npu_models())
+                st = plugin._build_state(None)
+                self.assertTrue(st["runtime"]["has_omni_1440p_model"])
+                self.assertTrue(st["runtime"]["ready"])
+
+                # Round-trip upscale_target = 1440p in per-game config
+                gcfg, apps = plugin_main._read_all_configs()
+                plugin_main._apply_patch(apps.setdefault("12345", {}), {"upscale_enabled": True, "upscale_target": "1440p"})
+                plugin_main._write_all_configs(gcfg, apps)
+                st_g = plugin._build_state("12345")
+                self.assertEqual(st_g["config"]["upscale_target"], "1440p")
+                self.assertEqual(st_g["global_config"]["upscale_target"], "auto")
+
 
 if __name__ == "__main__":
     unittest.main()

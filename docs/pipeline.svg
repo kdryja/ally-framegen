@@ -32,7 +32,7 @@
     <!-- Box 1: Steam Game -->
     <rect x="44" y="68" width="206" height="58" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
     <text x="147" y="92" fill="#f8fafc" font-size="14" font-weight="700" text-anchor="middle">Steam Game</text>
-    <text x="147" y="112" fill="#94a3b8" font-size="11.5" text-anchor="middle">540p / 576p / 720p (DX/VK)</text>
+    <text x="147" y="112" fill="#94a3b8" font-size="11.5" text-anchor="middle">540p / 720p / 900p (DX/VK)</text>
 
     <!-- Box 2: Vulkan Implicit Layer -->
     <rect x="312" y="68" width="234" height="58" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.3"/>
@@ -46,13 +46,13 @@
 
     <!-- Box 4: Display Output -->
     <rect x="932" y="68" width="224" height="58" rx="10" fill="#14532d" fill-opacity="0.75" stroke="#4ade80" stroke-width="1.5"/>
-    <text x="1044" y="92" fill="#f0fdf4" font-size="14.5" font-weight="800" text-anchor="middle">1080p · 2× / 3× / 4×</text>
+    <text x="1044" y="92" fill="#f0fdf4" font-size="14.5" font-weight="800" text-anchor="middle">1080p / 1440p · 2×–4×</text>
     <text x="1044" y="112" fill="#bbf7d0" font-size="11.5" text-anchor="middle">Gamescope SDR &amp; HDR10 PQ</text>
 
     <!-- Bottom Lane Box: Host Daemon + NPU -->
     <rect x="312" y="192" width="552" height="60" rx="10" fill="#1f172a" stroke="#fb923c" stroke-width="1.5"/>
     <text x="588" y="216" fill="#fff7ed" font-size="14.5" font-weight="700" text-anchor="middle">ally-fg-npud → Single-Pass XINT8 Model on AIE2P</text>
-    <text x="588" y="237" fill="#fdba74" font-size="11.5" text-anchor="middle">XDNA-Omni Perf (6.22 ms) · Quality (8.55 ms) · TSR v3 · VFI v1 · 0% iGPU AI load</text>
+    <text x="588" y="237" fill="#fdba74" font-size="11.5" text-anchor="middle">XDNA-Omni Perf · Quality · 1440p · TSR v3 · VFI v1 · 0% iGPU AI load</text>
 
     <!-- Bottom right note -->
     <rect x="932" y="192" width="224" height="60" rx="10" fill="#1e293b" fill-opacity="0.75" stroke="#334155"/>

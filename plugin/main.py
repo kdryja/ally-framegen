@@ -68,6 +68,7 @@ XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
 SR_MODEL_FILES = ("xdna_tsr_15x_640x360_int8.onnx", "xdna_tsr_15x_640x384_int8.onnx", "xdna_tsr_15x_int8.onnx")
 OMNI_MODEL_FILE = "xdna_omni_v1_640x360_int8.onnx"
 OMNI_2X_MODEL_FILE = "xdna_omni_2x_480x272_int8.onnx"
+OMNI_1440P_MODEL_FILE = "xdna_omni_1440p_640x360_int8.onnx"
 REQUIRED_LIBS = (
     "libonnxruntime.so.1.30.0",
     "libonnxruntime_providers_shared.so",
@@ -767,6 +768,9 @@ class Plugin:
         bundled_omni_2x = os.path.join(PLUGIN_DIR, "models", OMNI_2X_MODEL_FILE)
         if os.path.isfile(bundled_omni_2x):
             _copy_if_newer(bundled_omni_2x, os.path.join(MODELS_DIR, OMNI_2X_MODEL_FILE), 0o644)
+        bundled_omni_1440p = os.path.join(PLUGIN_DIR, "models", OMNI_1440P_MODEL_FILE)
+        if os.path.isfile(bundled_omni_1440p):
+            _copy_if_newer(bundled_omni_1440p, os.path.join(MODELS_DIR, OMNI_1440P_MODEL_FILE), 0o644)
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
@@ -803,11 +807,15 @@ class Plugin:
     def _has_omni_2x_model(self):
         return os.path.isfile(os.path.join(MODELS_DIR, OMNI_2X_MODEL_FILE))
 
+    def _has_omni_1440p_model(self):
+        return os.path.isfile(os.path.join(MODELS_DIR, OMNI_1440P_MODEL_FILE))
+
     def _has_npu_models(self):
         return (
             self._has_xdna_model()
             or self._has_omni_model()
             or self._has_omni_2x_model()
+            or self._has_omni_1440p_model()
             or self._has_sr_model()
         )
 
@@ -1002,6 +1010,7 @@ class Plugin:
         has_sr = self._has_sr_model()
         has_omni = self._has_omni_model()
         has_omni_2x = self._has_omni_2x_model()
+        has_omni_1440p = self._has_omni_1440p_model()
         has_models = self._has_npu_models()
         raw_stats = self._read_stats()
         if running:
@@ -1036,6 +1045,7 @@ class Plugin:
                 "has_sr_model": has_sr,
                 "has_omni_model": has_omni,
                 "has_omni_2x_model": has_omni_2x,
+                "has_omni_1440p_model": has_omni_1440p,
                 "installing": self._install_state["installing"],
                 "install_step": self._install_state["step"],
                 "install_error": self._install_state["error"],
@@ -1148,7 +1158,9 @@ class Plugin:
             eff = dict(gcfg)
             if gid and gid in apps:
                 eff.update(apps[gid])
-            if eff.get("upscale_enabled") and eff.get("enabled") and self._has_omni_model():
+            if eff.get("upscale_enabled") and eff.get("upscale_target") == "1440p" and self._has_omni_1440p_model():
+                model_arg = "omni1440p"
+            elif eff.get("upscale_enabled") and eff.get("enabled") and self._has_omni_model():
                 model_arg = "omni"
             elif eff.get("upscale_enabled") and not eff.get("enabled") and self._has_sr_model():
                 model_arg = "sr"
@@ -1158,6 +1170,8 @@ class Plugin:
                 model_arg = "omni"
             elif self._has_omni_2x_model():
                 model_arg = "omni2x"
+            elif self._has_omni_1440p_model():
+                model_arg = "omni1440p"
             else:
                 model_arg = "sr"
             was_running, _ = await asyncio.to_thread(self._daemon_running, True)

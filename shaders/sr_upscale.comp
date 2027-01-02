@@ -19,7 +19,7 @@ layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D outImg;
 layout(set = 0, binding = 1, rgba8) writeonly uniform image2D outImg;
 #endif
 
-// Stage 2: Packed NCHW [27, 360, 640] (1.5x) or [48, 270, 480] (2.0x) signed int8 NPU residuals (scale = 1/128)
+// Stage 2: Packed NCHW [27, 360, 640] (1.5x->1080p), [48, 270, 480] (2.0x->1080p), or [48, 360, 640] (2.0x->1440p)
 layout(std430, set = 0, binding = 2) readonly buffer NpuResBuf {
     uint data[];
 } npuRes;
@@ -28,7 +28,7 @@ layout(push_constant) uniform Push {
     vec2  uLrRes;
     vec2  uHrRes;
     float uSharpness; // 0.0 .. 1.0 (RCAS strength)
-    uint  uFlags;     // bit0=split_screen, bit1=hdr_unclamped, bit2=has_npu_res, bit3=is_srgb_linear, bit4=is_npu_2x
+    uint  uFlags;     // bit0=split_screen, bit1=hdr_unclamped, bit2=has_npu_res, bit3=is_srgb_linear, bit4=is_npu_2x, bit5=is_npu_1440p
 } pc;
 
 float luma(vec3 c) {
@@ -197,6 +197,7 @@ void main() {
     bool has_npu_res    = (pc.uFlags & 4u) != 0u;
     bool is_srgb_linear = (pc.uFlags & 8u) != 0u;
     bool is_npu_2x      = (pc.uFlags & 16u) != 0u;
+    bool is_npu_1440p   = (pc.uFlags & 32u) != 0u;
 
     vec3 out_col;
     vec3 lr_mn = vec3(0.0);
@@ -217,14 +218,19 @@ void main() {
         out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, lr_mn, lr_mx);
         if (has_npu_res) {
             // Apply NPU companded residual in perceptual sRGB space (exact match to training!).
-            // Fixed NPU residual grids: 480x270 (4x4 -> 1080p) for Performance, 640x360 (3x3 -> 1080p) for Quality.
-            // For intermediate 16:9 game resolutions (e.g. 1024x576 on 540p model, 1600x900 on 720p model),
+            // Fixed NPU residual grids:
+            //   - 480x270 (4x4 -> 1080p) for Performance (540p/576p -> 1080p)
+            //   - 640x360 (3x3 -> 1080p) for Quality / TSR (720p -> 1080p)
+            //   - 640x360 (4x4 -> 1440p) for Native 1440p (720p/900p/1080p -> 1440p)
+            // For intermediate 16:9 game resolutions (e.g. 576p on 540p model, 900p on 720p->1440p model),
             // scale the residual by the remaining frequency gap so native LR detail is never oversharpened.
             float model_h = is_npu_2x ? 540.0 : 720.0;
             float res_scale = clamp((pc.uHrRes.y - pc.uLrRes.y) / max(pc.uHrRes.y - model_h, 1.0), 0.35, 1.0);
-            vec3 delta = (is_npu_2x
-                ? decode_npu_residual_4x4(px, 480u, 270u)
-                : decode_npu_residual_3x3(px, 640u, 360u)) * res_scale;
+            vec3 delta = (is_npu_1440p
+                ? decode_npu_residual_4x4(px, 640u, 360u)
+                : (is_npu_2x
+                    ? decode_npu_residual_4x4(px, 480u, 270u)
+                    : decode_npu_residual_3x3(px, 640u, 360u))) * res_scale;
             // Contrast-proportional local LR anti-ringing envelope: zero overshoot on flat areas
             // (eliminates HDR10 PQ white ringing/shimmer outside logos) while keeping full edge
             // and thin-text sharpening headroom where local LR contrast exists.

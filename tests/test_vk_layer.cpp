@@ -1051,6 +1051,49 @@ int main(int argc, char** argv) {
         unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
     }
 
+    // 12f. Native 1440p Virtual SR (720p/900p/1080p -> 2560x1440, XDNA-Omni 1440p) + clean teardown:
+    for (VkExtent2D test_lr : std::vector<VkExtent2D>{{1280, 720}, {1600, 900}, {1920, 1080}}) {
+        {
+            std::ofstream f(cfg_path);
+            f << "[global]\n"
+              << "enabled = 0\n"
+              << "upscale_enabled = 1\n"
+              << "upscale_target = 1440p\n";
+        }
+        g_created_images = g_destroyed_images = g_created_views = g_destroyed_views = g_alloc_mem = g_free_mem = 0;
+        VkSwapchainCreateInfoKHR sc_1440_ci = sc_sr_ci;
+        sc_1440_ci.surface = reinterpret_cast<VkSurfaceKHR>(1);
+        sc_1440_ci.imageExtent = test_lr;
+        VkSwapchainKHR sc_1440 = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_1440_ci, nullptr, &sc_1440) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 2560 && g_last_sc_ci.imageExtent.height == 1440);
+        assert(g_created_images == 3 && g_created_views == 3 && g_alloc_mem == 3);
+
+        uint32_t idx1440 = 0;
+        VkResult res1440 = VK_SUCCESS;
+        VkPresentInfoKHR pi_1440{};
+        pi_1440.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi_1440.swapchainCount = 1;
+        pi_1440.pSwapchains = &sc_1440;
+        pi_1440.pImageIndices = &idx1440;
+        pi_1440.pResults = &res1440;
+
+        g_mock_current_extent = test_lr;
+        g_mock_present_result = VK_ERROR_OUT_OF_DATE_KHR;
+        assert(fnPresent(q_gfx, &pi_1440) == VK_SUCCESS);
+        assert(res1440 == VK_SUCCESS);
+
+        g_mock_current_extent = {2560, 1440};
+        assert(fnPresent(q_gfx, &pi_1440) == VK_ERROR_OUT_OF_DATE_KHR);
+
+        g_mock_present_result = VK_SUCCESS;
+        g_mock_current_extent = {1280, 720};
+        fnDestroySC(dev_sc, sc_1440, nullptr);
+        assert(g_created_images == g_destroyed_images);
+        assert(g_created_views == g_destroyed_views);
+        assert(g_alloc_mem == g_free_mem);
+    }
+
     // 13. Config parser hardening: NaN/inf sharpness, locale-independent ASCII float parsing,
     //     ';' comments in app profile, same-second inode change
     {
@@ -1105,6 +1148,6 @@ int main(int argc, char** argv) {
 
     dlclose(dl);
     unlink(cfg_path.c_str());
-    std::printf("PASS: all 20 Vulkan layer spec, WSI, Gamescope-SR (720p+540p+non-bypass), present-fence OUT_OF_DATE, per-surface SR, locale-config & coexistence tests succeeded!\n");
+    std::printf("PASS: all 21 Vulkan layer spec, WSI, Gamescope-SR (720p+540p+1440p+non-bypass), present-fence OUT_OF_DATE, per-surface SR, locale-config & coexistence tests succeeded!\n");
     return 0;
 }

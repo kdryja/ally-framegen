@@ -456,13 +456,22 @@ public:
         return file_exists(omni_2x_model_path());
     }
 
-    bool is_loaded() const { return xv_loaded_ || sr_loaded_ || omni_loaded_ || omni_2x_loaded_; }
+    std::string omni_1440p_model_path() const {
+        return model_dir_ + "/xdna_omni_1440p_640x360_int8.onnx";
+    }
+
+    bool has_omni_1440p_model() const {
+        return file_exists(omni_1440p_model_path());
+    }
+
+    bool is_loaded() const { return xv_loaded_ || sr_loaded_ || omni_loaded_ || omni_2x_loaded_ || omni_1440p_loaded_; }
     bool xv_loaded() const { return xv_loaded_; }
     uint32_t loaded_models_mask() const {
         return (xv_loaded_ ? allyfg::LOADED_VFI : 0u)
              | (sr_loaded_ ? allyfg::LOADED_TSR : 0u)
              | (omni_loaded_ ? allyfg::LOADED_OMNI : 0u)
              | (omni_2x_loaded_ ? allyfg::LOADED_OMNI_2X : 0u)
+             | (omni_1440p_loaded_ ? allyfg::LOADED_OMNI_1440P : 0u)
              | (concurrent_sr_vfi_unsupported_ ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
     }
     bool concurrent_sr_vfi_unsupported() const { return concurrent_sr_vfi_unsupported_; }
@@ -539,11 +548,12 @@ public:
         try {
             sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
         } catch (const std::exception&) {
-            if (sr_loaded_ || omni_loaded_ || omni_2x_loaded_) {
+            if (sr_loaded_ || omni_loaded_ || omni_2x_loaded_ || omni_1440p_loaded_) {
                 const bool had_sr = sr_loaded_;
                 unload_sr();
                 unload_omni();
                 unload_omni_2x();
+                unload_omni_1440p();
                 sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
                 if (had_sr) concurrent_sr_vfi_unsupported_ = true;
             } else {
@@ -610,6 +620,9 @@ public:
         if (omni_2x_loaded_) {
             unload_omni_2x();
         }
+        if (omni_1440p_loaded_) {
+            unload_omni_1440p();
+        }
         if (concurrent_sr_vfi_unsupported_ && xv_loaded_) {
             unload_xdna();
         }
@@ -617,11 +630,12 @@ public:
             sess_sr_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
         } catch (const std::exception&) {
             // If XRT columns were busy with XDNA-VFI or XDNA-Omni, unload and retry cleanly
-            if (xv_loaded_ || omni_loaded_ || omni_2x_loaded_) {
+            if (xv_loaded_ || omni_loaded_ || omni_2x_loaded_ || omni_1440p_loaded_) {
                 const bool had_xv = xv_loaded_;
                 unload_xdna();
                 unload_omni();
                 unload_omni_2x();
+                unload_omni_1440p();
                 sess_sr_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
                 if (had_xv) concurrent_sr_vfi_unsupported_ = true;
             } else {
@@ -700,13 +714,17 @@ public:
         if (omni_2x_loaded_) {
             unload_omni_2x();
         }
+        if (omni_1440p_loaded_) {
+            unload_omni_1440p();
+        }
         try {
             sess_omni_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
         } catch (const std::exception&) {
-            if (sr_loaded_ || xv_loaded_ || omni_2x_loaded_) {
+            if (sr_loaded_ || xv_loaded_ || omni_2x_loaded_ || omni_1440p_loaded_) {
                 unload_sr();
                 unload_xdna();
                 unload_omni_2x();
+                unload_omni_1440p();
                 sess_omni_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
             } else {
                 throw;
@@ -774,16 +792,20 @@ public:
         if (omni_loaded_) {
             unload_omni();
         }
+        if (omni_1440p_loaded_) {
+            unload_omni_1440p();
+        }
         if (sr_loaded_) {
             unload_sr();
         }
         try {
             sess_omni_2x_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
         } catch (const std::exception&) {
-            if (sr_loaded_ || xv_loaded_ || omni_loaded_) {
+            if (sr_loaded_ || xv_loaded_ || omni_loaded_ || omni_1440p_loaded_) {
                 unload_sr();
                 unload_xdna();
                 unload_omni();
+                unload_omni_1440p();
                 sess_omni_2x_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
             } else {
                 throw;
@@ -809,6 +831,97 @@ public:
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-Omni-2x (fused 540p->1080p SR + 240x135 VFI XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
         std::fflush(stderr);
+    }
+
+    void ensure_omni_1440p_loaded() {
+        if (omni_1440p_loaded_) return;
+        std::string mpath = omni_1440p_model_path();
+        if (!file_exists(mpath)) {
+            throw std::runtime_error("XDNA-Omni 1440p ONNX model not installed");
+        }
+        auto t0 = Clock::now();
+        ensure_env();
+
+        std::string cache_dir = base_dir_ + "/cache";
+        mkdir(cache_dir.c_str(), 0755);
+
+        uint64_t h = 14695981039346656037ULL;
+        {
+            std::ifstream mf(mpath, std::ios::binary);
+            char buf[65536];
+            while (mf) {
+                mf.read(buf, sizeof(buf));
+                std::streamsize n = mf.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<uint8_t>(buf[i]);
+                    h *= 1099511628211ULL;
+                }
+            }
+        }
+        char key_buf[64];
+        std::snprintf(key_buf, sizeof(key_buf), "xdna_omni_1440p_o3_%016llx", static_cast<unsigned long long>(h));
+
+        Ort::SessionOptions so;
+        so.SetIntraOpNumThreads(1);
+        so.SetInterOpNumThreads(1);
+        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        so.AddConfigEntry("session.inter_op.allow_spinning", "0");
+
+        std::unordered_map<std::string, std::string> opts;
+        opts["cache_dir"] = cache_dir;
+        opts["cache_key"] = key_buf;
+        opts["enable_cache_file_io_in_mem"] = "0";
+        opts["target"] = "X2";
+        opts["opt_level"] = "3";
+        if (file_exists(xclbin_path())) {
+            opts["xclbin"] = xclbin_path();
+        }
+        so.AppendExecutionProvider_V2(*env_, npu_devs_, opts);
+
+        if (omni_loaded_) unload_omni();
+        if (omni_2x_loaded_) unload_omni_2x();
+        if (sr_loaded_) unload_sr();
+        try {
+            sess_omni_1440p_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
+        } catch (const std::exception&) {
+            if (sr_loaded_ || xv_loaded_ || omni_loaded_ || omni_2x_loaded_) {
+                unload_sr();
+                unload_xdna();
+                unload_omni();
+                unload_omni_2x();
+                sess_omni_1440p_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
+            } else {
+                throw;
+            }
+        }
+
+        auto ti = sess_omni_1440p_->GetInputTypeInfo(0);
+        auto shp = ti.GetTensorTypeAndShapeInfo().GetShape();
+        if (shp.size() != 4 || shp[1] != 12
+            || shp[2] != static_cast<int64_t>(allyfg::SR_GRID_H)
+            || shp[3] != static_cast<int64_t>(allyfg::SR_GRID_W)) {
+            sess_omni_1440p_.reset();
+            throw std::runtime_error("Unexpected XDNA-Omni 1440p input dimensions (expected [1,12,360,640])");
+        }
+
+        const size_t grid_hw = static_cast<size_t>(allyfg::SR_GRID_H) * allyfg::SR_GRID_W;
+        omni1440_curr_.assign(12 * grid_hw, 0);
+        omni1440_prev_.assign(12 * grid_hw, 0);
+        omni1440_state_.assign(allyfg::SR_STATE_CH * grid_hw, 0);
+        omni1440_next_state_.assign(allyfg::SR_STATE_CH * grid_hw, 0);
+        omni_1440p_loaded_ = true;
+        reset_omni_1440p_ring();
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-Omni 1440p (fused 720p->1440p SR + 320x180 VFI XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
+        std::fflush(stderr);
+    }
+
+    void unload_omni_1440p() {
+        if (!omni_1440p_loaded_) return;
+        sess_omni_1440p_.reset();
+        omni_1440p_loaded_ = false;
+        reset_omni_1440p_ring();
     }
 
     void unload_omni_2x() {
@@ -841,6 +954,7 @@ public:
 
     void unload() {
         if (!is_loaded()) return;
+        unload_omni_1440p();
         unload_omni_2x();
         unload_omni();
         unload_sr();
@@ -888,6 +1002,19 @@ public:
         if (omni2x_owner_ == 0 || omni2x_owner_ == client_key) reset_omni_2x_ring();
     }
 
+    void reset_omni_1440p_ring() {
+        omni1440_primed_ = false;
+        omni1440_static_streak_ = 0;
+        omni1440_prev_gen_ = 0;
+        omni1440_prev_frame_id_ = 0;
+        omni1440_owner_ = 0;
+        std::fill(omni1440_state_.begin(), omni1440_state_.end(), static_cast<int8_t>(0));
+    }
+
+    void reset_omni_1440p_ring_if_owner(uint64_t client_key) {
+        if (omni1440_owner_ == 0 || omni1440_owner_ == client_key) reset_omni_1440p_ring();
+    }
+
     void reset_sr_ring() {
         sr_primed_ = false;
         sr_prev_gen_ = 0;
@@ -904,6 +1031,261 @@ public:
         reset_sr_ring();
         reset_omni_ring();
         reset_omni_2x_ring();
+        reset_omni_1440p_ring();
+    }
+
+    // ---------------------------------------------------------------------
+    // XDNA-Omni 1440p: Single-Pass 720p->1440p (2.0x) SR + optional 320x180 VFI Flow!
+    // Serves BOTH OP_SR_PROCESS (fg_slot == nullptr) AND OP_SR_FG_PROCESS!
+    // ---------------------------------------------------------------------
+    void process_omni_1440p_slot(allyfg::SrShmSlot& sr_slot, allyfg::ShmSlot* fg_slot, uint64_t client_key = 0) {
+        sr_slot.ready = 0;
+        sr_slot.scene_cut = 0;
+        sr_slot.status = 0;
+        sr_slot.resp_seq = sr_slot.seq;
+        sr_slot.out_w = allyfg::SR_GRID_W;
+        sr_slot.out_h = allyfg::SR_GRID_H;
+        sr_slot.npu_ms = 0.0f;
+        sr_slot.cpu_glue_ms = 0.0f;
+
+        if (fg_slot) {
+            fg_slot->status = 0;
+            fg_slot->ready = 0;
+            fg_slot->scene_cut = 0;
+            fg_slot->is_static = 0;
+            fg_slot->resp_seq = fg_slot->seq;
+            fg_slot->out_model_id = allyfg::MODEL_XDNA_OMNI_1440P;
+            fg_slot->out_w = allyfg::OMNI_OUT_W;
+            fg_slot->out_h = allyfg::OMNI_OUT_H;
+            fg_slot->out_planes = allyfg::OMNI_PLANES;
+            fg_slot->npu_ms = 0.0f;
+            fg_slot->cpu_glue_ms = 0.0f;
+        }
+
+        if (!has_omni_1440p_model() || sr_slot.in_w != allyfg::SR_IN_W || sr_slot.in_h != allyfg::SR_IN_H) {
+            sr_slot.status = 1;
+            if (fg_slot) fg_slot->status = 1;
+            return;
+        }
+
+        ensure_omni_1440p_loaded();
+        active_model_ = allyfg::MODEL_XDNA_OMNI_1440P;
+        omni1440_owner_ = client_key;
+
+        auto t_total = Clock::now();
+        const uint64_t scoped_gen = (client_key << 24) ^ sr_slot.gen ^ 0x31343430ULL;
+        const bool bgra = (sr_slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
+        const bool skip_static = fg_slot && ((fg_slot->flags & allyfg::FLAG_SKIP_STATIC) != 0);
+        constexpr uint32_t GW = allyfg::SR_GRID_W; // 640
+        constexpr uint32_t GH = allyfg::SR_GRID_H; // 360
+        constexpr size_t plane = static_cast<size_t>(GW) * GH;
+        const uint8_t* px = sr_slot.in_pixels;
+        const int8_t* lut = u8_to_i8_lut_.data();
+
+        // 1. 4-thread S2D(2) 1280x720 RGBA8 -> INT8 [12, 360, 640]
+        pool_.parallel_for(4, [&](int chunk) {
+            const uint32_t y0 = (GH * static_cast<uint32_t>(chunk)) / 4u;
+            const uint32_t y1 = (GH * static_cast<uint32_t>(chunk + 1)) / 4u;
+            for (uint32_t by = y0; by < y1; ++by) {
+                const uint8_t* row0 = px + static_cast<size_t>(by * 2u) * allyfg::SR_IN_W * 4u;
+                const uint8_t* row1 = row0 + static_cast<size_t>(allyfg::SR_IN_W) * 4u;
+                const size_t dst_row = static_cast<size_t>(by) * GW;
+                int8_t* c0  = omni1440_curr_.data() + 0  * plane + dst_row;
+                int8_t* c1  = omni1440_curr_.data() + 1  * plane + dst_row;
+                int8_t* c2  = omni1440_curr_.data() + 2  * plane + dst_row;
+                int8_t* c3  = omni1440_curr_.data() + 3  * plane + dst_row;
+                int8_t* c4  = omni1440_curr_.data() + 4  * plane + dst_row;
+                int8_t* c5  = omni1440_curr_.data() + 5  * plane + dst_row;
+                int8_t* c6  = omni1440_curr_.data() + 6  * plane + dst_row;
+                int8_t* c7  = omni1440_curr_.data() + 7  * plane + dst_row;
+                int8_t* c8  = omni1440_curr_.data() + 8  * plane + dst_row;
+                int8_t* c9  = omni1440_curr_.data() + 9  * plane + dst_row;
+                int8_t* c10 = omni1440_curr_.data() + 10 * plane + dst_row;
+                int8_t* c11 = omni1440_curr_.data() + 11 * plane + dst_row;
+                if (bgra) {
+                    for (uint32_t bx = 0; bx < GW; ++bx) {
+                        const uint8_t* p00 = row0 + bx * 8u;
+                        const uint8_t* p01 = p00 + 4u;
+                        const uint8_t* p10 = row1 + bx * 8u;
+                        const uint8_t* p11 = p10 + 4u;
+                        c0[bx]  = lut[p00[2]]; c1[bx]  = lut[p00[1]]; c2[bx]  = lut[p00[0]];
+                        c3[bx]  = lut[p01[2]]; c4[bx]  = lut[p01[1]]; c5[bx]  = lut[p01[0]];
+                        c6[bx]  = lut[p10[2]]; c7[bx]  = lut[p10[1]]; c8[bx]  = lut[p10[0]];
+                        c9[bx]  = lut[p11[2]]; c10[bx] = lut[p11[1]]; c11[bx] = lut[p11[0]];
+                    }
+                } else {
+                    for (uint32_t bx = 0; bx < GW; ++bx) {
+                        const uint8_t* p00 = row0 + bx * 8u;
+                        const uint8_t* p01 = p00 + 4u;
+                        const uint8_t* p10 = row1 + bx * 8u;
+                        const uint8_t* p11 = p10 + 4u;
+                        c0[bx]  = lut[p00[0]]; c1[bx]  = lut[p00[1]]; c2[bx]  = lut[p00[2]];
+                        c3[bx]  = lut[p01[0]]; c4[bx]  = lut[p01[1]]; c5[bx]  = lut[p01[2]];
+                        c6[bx]  = lut[p10[0]]; c7[bx]  = lut[p10[1]]; c8[bx]  = lut[p10[2]];
+                        c9[bx]  = lut[p11[0]]; c10[bx] = lut[p11[1]]; c11[bx] = lut[p11[2]];
+                    }
+                }
+            }
+        });
+
+        // 2. Fast subsampled scene-cut & frozen-frame check
+        bool reset_state = (!omni1440_primed_ || scoped_gen != omni1440_prev_gen_);
+        bool is_cut = false;
+        bool is_st = false;
+        if (!reset_state && !skip_static) {
+            constexpr float inv256 = 1.0f / 256.0f;
+            float sad = 0.0f;
+            uint32_t cnt = 0;
+            uint32_t h_prev[3][16] = {};
+            uint32_t h_curr[3][16] = {};
+            for (size_t p = 0; p < plane; p += 29) {
+                for (int ch = 0; ch < 3; ++ch) {
+                    const size_t idx = static_cast<size_t>(ch) * plane + p;
+                    const int a = static_cast<int>(omni1440_prev_[idx]) + 128;
+                    const int b = static_cast<int>(omni1440_curr_[idx]) + 128;
+                    sad += static_cast<float>(std::abs(b - a)) * inv256;
+                    h_prev[ch][a >> 4]++;
+                    h_curr[ch][b >> 4]++;
+                }
+                cnt++;
+            }
+            const float mean_diff = sad / static_cast<float>(std::max(1u, cnt * 3u));
+            if (fg_slot) fg_slot->mean_diff = mean_diff;
+            const float inv_cnt = 1.0f / static_cast<float>(std::max(1u, cnt));
+            float hist_sum = 0.0f;
+            for (int ch = 0; ch < 3; ++ch) {
+                for (int b = 0; b < 16; ++b) {
+                    hist_sum += std::fabs(static_cast<float>(h_curr[ch][b]) - static_cast<float>(h_prev[ch][b])) * inv_cnt;
+                }
+            }
+            const float rgb_hist_l1 = hist_sum / 3.0f;
+            is_cut = is_scene_cut(mean_diff, rgb_hist_l1);
+            constexpr float FROZEN_DIFF_THR = 0.00015f;
+            constexpr uint32_t FROZEN_STREAK_MIN = 30u;
+            if (is_cut) {
+                reset_state = true;
+                sr_slot.scene_cut = 1u;
+                if (fg_slot) fg_slot->scene_cut = 1u;
+                omni1440_static_streak_ = 0;
+                is_st = false;
+            } else if (fg_slot && mean_diff < FROZEN_DIFF_THR) {
+                if (omni1440_static_streak_ < FROZEN_STREAK_MIN) omni1440_static_streak_++;
+                is_st = (omni1440_static_streak_ >= FROZEN_STREAK_MIN);
+                if (is_st) fg_slot->is_static = 1u;
+            } else {
+                omni1440_static_streak_ = 0;
+                is_st = false;
+            }
+        } else {
+            if (fg_slot) fg_slot->mean_diff = 0.0f;
+            omni1440_static_streak_ = 0;
+        }
+
+        if (reset_state) {
+            std::memcpy(omni1440_prev_.data(), omni1440_curr_.data(), omni1440_curr_.size());
+            std::fill(omni1440_state_.begin(), omni1440_state_.end(), static_cast<int8_t>(0));
+        }
+
+        // 3. ONE fused XDNA-Omni 1440p NPU pass -> out_res [48,360,640] + out_state [8,360,640] + out_flow [16,180,320]
+        const char* in_n[]  = {"in_curr", "in_prev", "in_state"};
+        const char* out_n[] = {"out_res", "out_state", "out_flow"};
+        int64_t shp12[] = {1, 12, static_cast<int64_t>(GH), static_cast<int64_t>(GW)};
+        int64_t shp8[]  = {1, static_cast<int64_t>(allyfg::SR_STATE_CH), static_cast<int64_t>(GH), static_cast<int64_t>(GW)};
+        std::vector<Ort::Value> ins;
+        ins.reserve(3);
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, omni1440_curr_.data(), omni1440_curr_.size(), shp12, 4));
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, omni1440_prev_.data(), omni1440_prev_.size(), shp12, 4));
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, omni1440_state_.data(), omni1440_state_.size(), shp8, 4));
+
+        auto t_npu = Clock::now();
+        auto outs = sess_omni_1440p_->Run(Ort::RunOptions{nullptr}, in_n, ins.data(), 3, out_n, 3);
+        double npu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_npu).count();
+
+        if (outs.size() != 3) {
+            throw std::runtime_error("Unexpected XDNA-Omni 1440p output tensor count");
+        }
+        auto ti0 = outs[0].GetTensorTypeAndShapeInfo();
+        auto ti1 = outs[1].GetTensorTypeAndShapeInfo();
+        auto ti2 = outs[2].GetTensorTypeAndShapeInfo();
+        if (ti0.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti0.GetElementCount() != allyfg::SR1440_OUT_BYTES) {
+            throw std::runtime_error("Unexpected XDNA-Omni 1440p SR residual tensor type/size");
+        }
+        if (ti1.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti1.GetElementCount() != omni1440_next_state_.size()) {
+            throw std::runtime_error("Unexpected XDNA-Omni 1440p state tensor type/size");
+        }
+        constexpr size_t OHW = allyfg::OMNI_OUT_HW;
+        if (ti2.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 || ti2.GetElementCount() != 16 * OHW) {
+            throw std::runtime_error("Unexpected XDNA-Omni 1440p flow tensor type/size");
+        }
+
+        // 4. Copy 11.06 MB 4x4 SR residual + recurrent state
+        std::memcpy(sr_slot.out_res_i8, outs[0].GetTensorData<int8_t>(), allyfg::SR1440_OUT_BYTES);
+        std::memcpy(omni1440_next_state_.data(), outs[1].GetTensorData<int8_t>(), omni1440_next_state_.size());
+        sr_slot.ready = 1u;
+
+        // 5. Pack 320x180 4-plane RGBA16F flow/logits/aux via LUTs when FG is requested
+        if (fg_slot) {
+            const bool emit_flow = (!reset_state && !is_st);
+            if (emit_flow) {
+                const int8_t* raw = outs[2].GetTensorData<int8_t>();
+                uint16_t* pack_a   = fg_slot->out_pack_f16;
+                uint16_t* pack_b   = pack_a   + OHW * 4;
+                uint16_t* pack_c   = pack_b   + OHW * 4;
+                uint16_t* pack_aux = pack_c   + OHW * 4;
+
+                const uint16_t* lf = lut_flow_f16_.data()  + 128;
+                const uint16_t* ll = lut_logit_f16_.data() + 128;
+                const uint16_t* la = lut_acc_f16_.data()   + 128;
+                const uint16_t* ls = lut_sig6_f16_.data()  + 128;
+
+                pool_.parallel_for(4, [&](int chunk) {
+                    const size_t i0 = (OHW * static_cast<size_t>(chunk)) / 4u;
+                    const size_t i1 = (OHW * static_cast<size_t>(chunk + 1)) / 4u;
+                    for (size_t i = i0; i < i1; ++i) {
+                        const size_t d = i * 4;
+                        pack_a[d + 0]   = lf[raw[ 0 * OHW + i]];
+                        pack_a[d + 1]   = lf[raw[ 1 * OHW + i]];
+                        pack_a[d + 2]   = lf[raw[ 2 * OHW + i]];
+                        pack_a[d + 3]   = lf[raw[ 3 * OHW + i]];
+                        pack_b[d + 0]   = lf[raw[ 4 * OHW + i]];
+                        pack_b[d + 1]   = lf[raw[ 5 * OHW + i]];
+                        pack_b[d + 2]   = lf[raw[ 6 * OHW + i]];
+                        pack_b[d + 3]   = lf[raw[ 7 * OHW + i]];
+                        pack_c[d + 0]   = ll[raw[ 8 * OHW + i]];
+                        pack_c[d + 1]   = ll[raw[ 9 * OHW + i]];
+                        pack_c[d + 2]   = ll[raw[10 * OHW + i]];
+                        pack_c[d + 3]   = ll[raw[11 * OHW + i]];
+                        pack_aux[d + 0] = la[raw[12 * OHW + i]];
+                        pack_aux[d + 1] = la[raw[13 * OHW + i]];
+                        pack_aux[d + 2] = ls[raw[14 * OHW + i]];
+                        pack_aux[d + 3] = ls[raw[15 * OHW + i]];
+                    }
+                });
+                fg_slot->pair_a = omni1440_prev_frame_id_;
+                fg_slot->pair_b = fg_slot->seq;
+                fg_slot->ready = 1u;
+            } else if (is_cut || is_st) {
+                fg_slot->pair_a = omni1440_prev_frame_id_;
+                fg_slot->pair_b = fg_slot->seq;
+            }
+        }
+
+        if (!is_st) {
+            std::swap(omni1440_prev_, omni1440_curr_);
+            std::swap(omni1440_state_, omni1440_next_state_);
+            if (fg_slot) omni1440_prev_frame_id_ = fg_slot->seq;
+        }
+        omni1440_primed_ = true;
+        omni1440_prev_gen_ = scoped_gen;
+
+        double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_total).count();
+        float cpu_ms = static_cast<float>(std::max(0.0, total_ms - npu_ms));
+        sr_slot.npu_ms = static_cast<float>(npu_ms);
+        sr_slot.cpu_glue_ms = cpu_ms;
+        if (fg_slot) {
+            fg_slot->npu_ms = static_cast<float>(npu_ms);
+            fg_slot->cpu_glue_ms = cpu_ms;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1927,6 +2309,15 @@ private:
     uint64_t omni2x_prev_gen_ = 0;
     uint64_t omni2x_prev_frame_id_ = 0;
 
+    // XDNA-Omni 1440p (fused 720p->1440p SR + 320x180 VFI) session & ping-pong buffers
+    std::unique_ptr<Ort::Session> sess_omni_1440p_;
+    bool omni_1440p_loaded_ = false;
+    std::vector<int8_t> omni1440_curr_, omni1440_prev_, omni1440_state_, omni1440_next_state_;
+    bool omni1440_primed_ = false;
+    uint32_t omni1440_static_streak_ = 0;
+    uint64_t omni1440_prev_gen_ = 0;
+    uint64_t omni1440_prev_frame_id_ = 0;
+
     std::array<int8_t, 256> u8_to_i8_lut_{};
     std::array<uint16_t, 256> lut_flow_f16_{};
     std::array<uint16_t, 256> lut_logit_f16_{};
@@ -1942,6 +2333,7 @@ private:
     uint64_t sr_owner_ = 0;
     uint64_t omni_owner_ = 0;
     uint64_t omni2x_owner_ = 0;
+    uint64_t omni1440_owner_ = 0;
 };
 
 // =========================================================================
@@ -2406,6 +2798,43 @@ int main(int argc, char** argv) {
             std::printf("BENCH XDNA-Omni Performance (540p SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
                         avg_npu, avg_cpu, avg_tot, fps);
         };
+        auto run_omni_1440p_bench = [&]() {
+            if (!engine.has_omni_1440p_model()) {
+                throw std::runtime_error("XDNA-Omni 1440p ONNX model not installed");
+            }
+            auto sr_slot = std::make_unique<allyfg::SrShmSlot>();
+            auto fg_slot = std::make_unique<allyfg::ShmSlot>();
+            std::memset(sr_slot.get(), 0, sizeof(*sr_slot));
+            std::memset(fg_slot.get(), 0, sizeof(*fg_slot));
+            sr_slot->gen = 1440;
+            sr_slot->flags = allyfg::FLAG_SR_TARGET_1440P;
+            sr_slot->in_w = allyfg::SR_IN_W;
+            sr_slot->in_h = allyfg::SR_IN_H;
+            fg_slot->gen = 1440;
+            fg_slot->flags = allyfg::FLAG_SKIP_STATIC;
+            for (size_t i = 0; i < allyfg::SR_IN_BYTES; ++i) {
+                sr_slot->in_pixels[i] = static_cast<uint8_t>((i * 37u) & 255u);
+            }
+            sr_slot->seq = fg_slot->seq = 1; engine.process_omni_1440p_slot(*sr_slot, fg_slot.get());
+            sr_slot->seq = fg_slot->seq = 2; engine.process_omni_1440p_slot(*sr_slot, fg_slot.get());
+            double sum_npu = 0, sum_cpu = 0;
+            for (int k = 0; k < 20; ++k) {
+                sr_slot->in_pixels[0] = static_cast<uint8_t>(k);
+                sr_slot->seq = fg_slot->seq = 3 + k;
+                engine.process_omni_1440p_slot(*sr_slot, fg_slot.get());
+                if (sr_slot->status != 0 || sr_slot->ready == 0) {
+                    throw std::runtime_error("XDNA-Omni 1440p bench frame failed");
+                }
+                sum_npu += sr_slot->npu_ms;
+                sum_cpu += sr_slot->cpu_glue_ms;
+            }
+            double avg_npu = sum_npu / 20.0;
+            double avg_cpu = sum_cpu / 20.0;
+            double avg_tot = avg_npu + avg_cpu;
+            double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
+            std::printf("BENCH XDNA-Omni 1440p (720p->1440p SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+                        avg_npu, avg_cpu, avg_tot, fps);
+        };
         try {
             if (bench_model == "xdna") {
                 run_xdna_bench();
@@ -2415,14 +2844,18 @@ int main(int argc, char** argv) {
                 run_omni_bench();
             } else if (bench_model == "omni2x") {
                 run_omni_2x_bench();
+            } else if (bench_model == "omni1440p") {
+                run_omni_1440p_bench();
             } else if (bench_model == "both" || bench_model == "all") {
                 if (engine.has_xdna_model()) run_xdna_bench();
                 if (engine.has_sr_model()) run_sr_bench();
                 if (engine.has_omni_model()) run_omni_bench();
                 if (engine.has_omni_2x_model()) run_omni_2x_bench();
+                if (engine.has_omni_1440p_model()) run_omni_1440p_bench();
             } else {
                 if (engine.has_omni_model()) run_omni_bench();
                 else if (engine.has_omni_2x_model()) run_omni_2x_bench();
+                else if (engine.has_omni_1440p_model()) run_omni_1440p_bench();
                 else if (engine.has_xdna_model()) run_xdna_bench();
                 else run_sr_bench();
             }
@@ -2491,12 +2924,13 @@ int main(int argc, char** argv) {
 
     Telemetry tel;
     tel.model = "xdna_vfi";
-    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
+    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model() || engine.has_omni_1440p_model();
     if (preload) {
         try {
             if (engine.has_xdna_model()) engine.ensure_xdna_loaded();
             else if (engine.has_omni_model()) engine.ensure_omni_loaded();
             else if (engine.has_omni_2x_model()) engine.ensure_omni_2x_loaded();
+            else if (engine.has_omni_1440p_model()) engine.ensure_omni_1440p_loaded();
             tel.npu_loaded = engine.is_loaded();
         } catch (const std::exception& e) {
             tel.state = "error";
@@ -2505,12 +2939,13 @@ int main(int argc, char** argv) {
         }
     }
     write_stats(stats_path, tel);
-    std::fprintf(stderr, "[ally-fg-npud] Listening on %s (models: %s, xdna_vfi=%s, xdna_tsr15=%s, xdna_omni=%s, xdna_omni2x=%s)\n",
+    std::fprintf(stderr, "[ally-fg-npud] Listening on %s (models: %s, xdna_vfi=%s, xdna_tsr15=%s, xdna_omni=%s, xdna_omni2x=%s, xdna_omni1440p=%s)\n",
                  sock_path.c_str(), model_dir.c_str(),
                  engine.has_xdna_model() ? "yes" : "no",
                  engine.has_sr_model() ? "yes" : "no",
                  engine.has_omni_model() ? "yes" : "no",
-                 engine.has_omni_2x_model() ? "yes" : "no");
+                 engine.has_omni_2x_model() ? "yes" : "no",
+                 engine.has_omni_1440p_model() ? "yes" : "no");
     std::fflush(stderr);
 
     static constexpr size_t MAX_CLIENTS = 16;
@@ -2607,7 +3042,8 @@ int main(int argc, char** argv) {
                             if (reg->magic == allyfg::IPC_MAGIC && reg->version == allyfg::IPC_VERSION) {
                                 reg->has_sr_model = (engine.has_sr_model() ? allyfg::CAP_SR_TSR : 0u)
                                                   | (engine.has_omni_model() ? allyfg::CAP_SR_OMNI : 0u)
-                                                  | (engine.has_omni_2x_model() ? allyfg::CAP_SR_OMNI_2X : 0u);
+                                                  | (engine.has_omni_2x_model() ? allyfg::CAP_SR_OMNI_2X : 0u)
+                                                  | (engine.has_omni_1440p_model() ? allyfg::CAP_SR_OMNI_1440P : 0u);
                                 __atomic_store_n(&reg->loaded_models, engine.loaded_models_mask(), __ATOMIC_RELEASE);
                                 char name_buf[sizeof(reg->app_name)] = {};
                                 std::memcpy(name_buf, reg->app_name, sizeof(name_buf));
@@ -2678,6 +3114,7 @@ int main(int argc, char** argv) {
                         engine.reset_vfi_ring_if_owner(c->conn_id);
                         engine.reset_omni_ring_if_owner(c->conn_id);
                         engine.reset_omni_2x_ring_if_owner(c->conn_id);
+                        engine.reset_omni_1440p_ring_if_owner(c->conn_id);
                         if (c->conn_id == fg_conn_id && req.active == 0) {
                             tel.fg_active = false;
                             fg_conn_id = 0;
@@ -2686,7 +3123,7 @@ int main(int argc, char** argv) {
                             tel.fg_active = req.active != 0;
                             if (tel.fg_active) fg_conn_id = c->conn_id;
                             else if (fg_conn_id == c->conn_id) fg_conn_id = 0;
-                            if (!tel.fg_active && (tel.model == "xdna_omni" || tel.model == "xdna_omni_2x")) {
+                            if (!tel.fg_active && (tel.model == "xdna_omni" || tel.model == "xdna_omni_2x" || tel.model == "xdna_omni_1440p")) {
                                 tel.sr_active = false;
                             }
                             if (!tel.fg_active && !tel.sr_active) {
@@ -2698,6 +3135,7 @@ int main(int argc, char** argv) {
                         engine.reset_sr_ring_if_owner(c->conn_id);
                         engine.reset_omni_ring_if_owner(c->conn_id);
                         engine.reset_omni_2x_ring_if_owner(c->conn_id);
+                        engine.reset_omni_1440p_ring_if_owner(c->conn_id);
                         if (active_conn_id == 0 || c->conn_id == active_conn_id) {
                             tel.sr_active = req.active != 0;
                             if (!tel.fg_active && !tel.sr_active) {
@@ -2726,17 +3164,20 @@ int main(int argc, char** argv) {
                             active_conn_id = c->conn_id;
                             update_tel = true;
                             auto& sr_slot = c->shm->sr_slots[req.slot];
-                            const bool is_2x = (sr_slot.in_w == allyfg::SR2X_IN_W && sr_slot.in_h == allyfg::SR2X_IN_H);
+                            const bool is_1440p = (sr_slot.flags & allyfg::FLAG_SR_TARGET_1440P) != 0;
+                            const bool is_2x = !is_1440p && (sr_slot.in_w == allyfg::SR2X_IN_W && sr_slot.in_h == allyfg::SR2X_IN_H);
                             try {
-                                if (is_2x) {
+                                if (is_1440p) {
+                                    engine.process_omni_1440p_slot(sr_slot, nullptr, c->conn_id);
+                                } else if (is_2x) {
                                     engine.process_omni_2x_slot(sr_slot, nullptr, c->conn_id);
                                 } else {
                                     engine.process_sr_slot(sr_slot, c->conn_id);
                                 }
                                 sync_loaded_models();
                                 tel.npu_loaded = engine.is_loaded();
-                                tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
-                                tel.model = is_2x ? "xdna_omni_2x" : "xdna_tsr";
+                                tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model() || engine.has_omni_1440p_model();
+                                tel.model = is_1440p ? "xdna_omni_1440p" : (is_2x ? "xdna_omni_2x" : "xdna_tsr");
                                 tel.sr_active = sr_slot.ready != 0;
                                 if (sr_slot.ready) {
                                     last_npu_work = Clock::now();
@@ -2749,7 +3190,8 @@ int main(int argc, char** argv) {
                                 }
                             } catch (const std::exception& e) {
                                 // Non-fatal for SR: unload broken XRT session so post-resume recovery works cleanly
-                                if (is_2x) engine.unload_omni_2x();
+                                if (is_1440p) engine.unload_omni_1440p();
+                                else if (is_2x) engine.unload_omni_2x();
                                 else engine.unload_sr();
                                 sync_loaded_models();
                                 sr_err_until = Clock::now() + std::chrono::seconds(3);
@@ -2782,18 +3224,26 @@ int main(int argc, char** argv) {
                             update_tel = true;
                             auto& sr_slot = c->shm->sr_slots[req.slot];
                             auto& fg_slot = c->shm->slots[req.slot];
-                            const bool use_omni_2x = engine.has_omni_2x_model()
+                            const bool want_1440p = (sr_slot.flags & allyfg::FLAG_SR_TARGET_1440P) != 0;
+                            const bool use_omni_1440p = want_1440p
+                                                     && engine.has_omni_1440p_model()
+                                                     && (fg_slot.model_id == allyfg::MODEL_XDNA_VFI)
+                                                     && (sr_slot.in_w == allyfg::SR_IN_W && sr_slot.in_h == allyfg::SR_IN_H);
+                            const bool use_omni_2x = !want_1440p
+                                                  && engine.has_omni_2x_model()
                                                   && (fg_slot.model_id == allyfg::MODEL_XDNA_VFI)
                                                   && (sr_slot.in_w == allyfg::SR2X_IN_W && sr_slot.in_h == allyfg::SR2X_IN_H);
-                            const bool use_omni = !use_omni_2x
+                            const bool use_omni = !want_1440p && !use_omni_2x
                                                && engine.has_omni_model()
                                                && (fg_slot.model_id == allyfg::MODEL_XDNA_VFI)
                                                && (sr_slot.in_w == allyfg::SR_IN_W && sr_slot.in_h == allyfg::SR_IN_H);
-                            if (use_omni_2x || use_omni) {
-                                // Single-pass fused XDNA-Omni (720p->1080p) or XDNA-Omni-2x (540p->1080p) in 1 NPU call!
+                            if (use_omni_1440p || use_omni_2x || use_omni) {
+                                // Single-pass fused XDNA-Omni (1440p, 720p->1080p, or 540p->1080p) in 1 NPU call!
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
-                                    if (use_omni_2x) {
+                                    if (use_omni_1440p) {
+                                        engine.process_omni_1440p_slot(sr_slot, &fg_slot, c->conn_id);
+                                    } else if (use_omni_2x) {
                                         engine.process_omni_2x_slot(sr_slot, &fg_slot, c->conn_id);
                                     } else {
                                         engine.process_omni_slot(sr_slot, fg_slot, c->conn_id);
@@ -2805,8 +3255,8 @@ int main(int argc, char** argv) {
                                         ema_cpu_ms = 0.0f;
                                     }
                                     tel.npu_loaded = engine.is_loaded();
-                                    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
-                                    tel.model = use_omni_2x ? "xdna_omni_2x" : "xdna_omni";
+                                    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model() || engine.has_omni_1440p_model();
+                                    tel.model = use_omni_1440p ? "xdna_omni_1440p" : (use_omni_2x ? "xdna_omni_2x" : "xdna_omni");
                                     tel.state = "active";
                                     tel.sr_active = sr_slot.ready != 0;
                                     tel.fg_active = true;
@@ -2836,16 +3286,17 @@ int main(int argc, char** argv) {
                                     tel.last_error = format_npu_error(e);
                                     write_stats(stats_path, tel);
                                     std::fprintf(stderr, "[ally-fg-npud] %s error (unloaded for recovery): %s\n",
-                                                 use_omni_2x ? "XDNA-Omni-2x" : "XDNA-Omni", tel.last_error.c_str());
+                                                 use_omni_1440p ? "XDNA-Omni-1440p" : (use_omni_2x ? "XDNA-Omni-2x" : "XDNA-Omni"),
+                                                 tel.last_error.c_str());
                                     std::fflush(stderr);
                                 }
                             } else {
-                                // Fallback: sequential XDNA-TSR + XDNA-VFI (skip SR if XRT can't hold both concurrently)
-                                if (!engine.concurrent_sr_vfi_unsupported() && engine.has_sr_model() && Clock::now() >= sr_err_until) {
+                                // Fallback: sequential XDNA-TSR + XDNA-VFI (1080p only; skip SR if 1440p or XRT can't hold both)
+                                if (!want_1440p && !engine.concurrent_sr_vfi_unsupported() && engine.has_sr_model() && Clock::now() >= sr_err_until) {
                                     try {
                                         engine.process_sr_slot(sr_slot, c->conn_id);
                                         sync_loaded_models();
-                                        tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
+                                        tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model() || engine.has_omni_1440p_model();
                                         tel.sr_active = sr_slot.ready != 0;
                                         if (sr_slot.ready && sr_slot.npu_ms > 0.0f) {
                                             ema_sr_npu_ms = (ema_sr_npu_ms == 0.0f) ? sr_slot.npu_ms : (ema_sr_npu_ms * 0.85f + sr_slot.npu_ms * 0.15f);
@@ -2997,6 +3448,7 @@ int main(int argc, char** argv) {
                 engine.reset_sr_ring_if_owner(dropped_id);
                 engine.reset_omni_ring_if_owner(dropped_id);
                 engine.reset_omni_2x_ring_if_owner(dropped_id);
+                engine.reset_omni_1440p_ring_if_owner(dropped_id);
                 if (clients.empty()) {
                     touch_guard.restore_all();
                     engine.reset_ring();

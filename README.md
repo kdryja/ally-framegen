@@ -18,9 +18,9 @@
   <a href="#technical-details">Technical Details</a>
 </p>
 
-A [Decky Loader](https://decky.xyz/) plugin that offloads **neural upscaling (`540p/576p/720p → 1080p`)** and **2× / 3× / 4× optical-flow frame generation** onto the **AMD XDNA 2 NPU** *(formerly Ally FrameGen)*.
+A [Decky Loader](https://decky.xyz/) plugin that offloads **neural upscaling (`540p/576p/720p → 1080p` and native `720p/900p → 1440p`)** and **2× / 3× / 4× optical-flow frame generation** onto the **AMD XDNA 2 NPU** *(formerly Ally FrameGen)*.
 
-Instead of competing with your game for Radeon iGPU compute, all neural inference runs on the dedicated AIE2P NPU (`6.2–8.6 ms` per frame) while lightweight Vulkan compute shaders composite directly into the game's swapchain. Zero Steam launch options, live mid-game toggles, and all four pure-`XINT8` models are trained from scratch under the MIT license.
+Instead of competing with your game for Radeon iGPU compute, all neural inference runs on the dedicated AIE2P NPU (`6.2–8.6 ms` per frame at 1080p) while lightweight Vulkan compute shaders composite directly into the game's swapchain. Zero Steam launch options, live mid-game toggles, and all five pure-`XINT8` models are trained from scratch under the MIT license.
 
 <p align="center">
   <img src="docs/pipeline.svg" alt="XDNA Omni Hybrid Radeon iGPU and AMD XDNA 2 NPU Pipeline" width="100%">
@@ -42,6 +42,7 @@ Measured on a **ROG Xbox Ally X20** (Ryzen AI Z2 Extreme, `6×8` AIE2P, Linux `a
 | **SR + FG (Perf)** | `XDNA-Omni Performance` | `540p/576p → 1080p` + `240×135` flow | **`6.22` / `6.95 ms`** | `~10–11 ms` (15–21 W) | **~80+ base / 120 FPS** |
 | **SR only (720p)** | `XDNA-TSR v3` | `720p → 1080p` | `~7.4` / `~7.8 ms` | `~12.4 ms` (21 W) | ~70+ FPS |
 | **SR + FG (Quality)** | `XDNA-Omni Quality` | `720p → 1080p` + `320×180` flow | **`8.55` / `9.88 ms`** | `13.0–14.4 ms` (21 W) | **~60 base / 120 FPS 2×** |
+| **SR + FG (1440p)** | `XDNA-Omni 1440p` | `720p/900p → 1440p` + `320×180` flow | *Same `640×360` graph* | *Docked / 1440p* | *Native 2× `2560×1440`* |
 | *Old sequential SR+FG* | *TSR + VFI (2 passes)* | *`720p → 1080p` + `256×144` flow* | *`13.8` / `15.9 ms`* | *`~23.1 ms` (21 W)* | *~38 base FPS* |
 
 ---
@@ -67,7 +68,7 @@ Unseen validation crops at **3× zoom** from `1024×576 → 1920×1080` (**XDNA-
      https://github.com/kdryja/xdna-omni/releases/latest/download/ally-framegen.zip
      ```
    - or download `ally-framegen.zip` from [Releases](https://github.com/kdryja/xdna-omni/releases) and use **Install Plugin from ZIP File**.
-3. Open **XDNA Omni** in the Quick Access Menu and tap **Install NPU Runtime** (~873 MB slim AMD XRT 2.26 + Ryzen AI 1.9 libs; all 4 ONNX models are already bundled).
+3. Open **XDNA Omni** in the Quick Access Menu and tap **Install NPU Runtime** (~873 MB slim AMD XRT 2.26 + Ryzen AI 1.9 libs; all 5 ONNX models are already bundled).
 
 > [!TIP]
 > Upgrading from **Ally FrameGen**? Installing the ZIP upgrades in place and keeps your existing NPU runtime and per-game configs.
@@ -90,8 +91,9 @@ To control which upscaling tier activates, set the game's resolution (in-game or
 
 | Game Resolution | Active NPU Model (SR + FG) | Best For |
 |---|---|---|
-| **`1024×576` / `960×540`** *(any `≤ 648p` 16:9)* | **`XDNA-Omni Performance`** (`6.22 ms`) | Battery / 15 W TDP, heavy UE5 & DX12 titles |
-| **`1280×720`** *(any `> 648p` 16:9)* | **`XDNA-Omni Quality`** (`8.55 ms`) / **`XDNA-TSR v3`** | Maximum sharpness on AC or lighter titles |
+| **`1024×576` / `960×540`** *(any `≤ 648p` 16:9, 1080p target)* | **`XDNA-Omni Performance`** (`6.22 ms`) | Battery / 15 W TDP, heavy UE5 & DX12 titles |
+| **`1280×720`** *(any `> 648p` 16:9, 1080p target)* | **`XDNA-Omni Quality`** (`8.55 ms`) / **`XDNA-TSR v3`** | Maximum sharpness & crisp HUD text on 1080p screens |
+| **`1280×720` / `1600×900`** *(**Advanced → 1440p Upscale Target**)* | **`XDNA-Omni 1440p`** | Native `2560×1440` docked / external 1440p monitors |
 
 > [!NOTE]
 > Override env vars: `DISABLE_ALLY_FG=1` bypasses the layer completely for a game; `ALLY_FG=1` opts in non-Steam desktop Vulkan apps.
@@ -139,12 +141,13 @@ curl -fsSL https://raw.githubusercontent.com/kdryja/xdna-omni/main/tools/enable-
 <details>
 <summary><strong>Bundled MIT Models &amp; Validation Metrics</strong></summary>
 
-All four models are pure power-of-two signed `XINT8` ONNX graphs (0 CPU fallback, compiled to 1 AIE2P subgraph via VAIP `target=X2` with content-hashed caching: `~3.1 s` cold compile, `~230–490 ms` warm load):
+All five models are pure power-of-two signed `XINT8` ONNX graphs (0 CPU fallback, compiled to 1 AIE2P subgraph via VAIP `target=X2` with content-hashed caching: `~3.1 s` cold compile, `~230–490 ms` warm load):
 
 | Model | File | Size | Accuracy (Pure `XINT8` Validation) |
 |---|---|---:|---|
-| **XDNA-Omni Quality** | `xdna_omni_v1_640x360_int8.onnx` | 969 KB | Games 720p SR `38.35 dB` (`+2.16 dB`, DISTS `0.0398` / `-45.9%`, shimmer `-15.5%`); REDS `34.61 dB` (`-47.0%` DISTS, `-19.4%` shimmer); 1080p VFI `30.13 dB` |
+| **XDNA-Omni Quality (v3)** | `xdna_omni_v1_640x360_int8.onnx` | 969 KB | Games 720p SR `38.25 dB` (DISTS `0.0412`, shimmer `-5.8%`); REDS `34.60 dB` (DISTS `0.0508`); **720p TrueType HUD text `17.07 dB` (`+2.03 dB`, `-29.1%` edge err)**; 1080p VFI `30.04 dB` (VM `29.30 dB`) |
 | **XDNA-Omni Performance** | `xdna_omni_2x_480x272_int8.onnx` | 998 KB | Games 576p `36.65 dB` (DISTS `0.0729`); Games 540p `36.26 dB` (DISTS `0.0691`); 576p TrueType HUD text `+0.89 dB` / `-14.6%` edge err; VFI `30.01 dB` (VM `29.38 dB`) |
+| **XDNA-Omni 1440p** | `xdna_omni_1440p_640x360_int8.onnx` | 972 KB | Native 720p→1440p `36.10 dB` (`+0.28 dB`, DISTS `-18.3%`); 900p→1440p `38.68 dB` (`+0.22 dB`); 720p→1440p TrueType HUD text `14.80 dB` (`+0.62 dB`, `-10.8%` edge err); VFI `30.16 dB` (VM `29.42 dB`) |
 | **XDNA-TSR v3** | `xdna_tsr_15x_640x360_int8.onnx` | 308 KB | Standalone 720p→1080p perceptual `DISTS + VGG + Log-rFFT` SR (`-46%` DISTS vs Catmull-Rom) |
 | **XDNA-VFI v1** | `xdna_vfi_v1_int8.onnx` | 1.24 MB | Vimeo-90K 2× `34.77 dB` (`0.9635` SSIM); 1080p 7-frame 2×/3×/4× `31.07 dB` (`0.9016` SSIM) |
 
@@ -193,6 +196,6 @@ make zip ORT_DIR=/tmp/ort
 
 ## License &amp; Credits
 
-- Plugin, Vulkan implicit layer, Linux NPU daemon, and all four **`XDNA-Omni` / `XDNA-TSR` / `XDNA-VFI` models &amp; training code:** [MIT License](LICENSE).
+- Plugin, Vulkan implicit layer, Linux NPU daemon, and all five **`XDNA-Omni` / `XDNA-TSR` / `XDNA-VFI` models &amp; training code:** [MIT License](LICENSE).
 - Original 4-tap softmax optical-flow composite concept inspired by [`sdil87/ally-fg`](https://github.com/sdil87/ally-fg) (MIT).
 - AMD XRT and Ryzen AI 1.9 runtime libraries are downloaded directly from AMD for personal use on AMD XDNA 2 hardware. Khronos Vulkan headers in `third_party/include/` are Apache-2.0 / MIT.

@@ -130,14 +130,17 @@ function statusSummary(st, game, isBenching) {
         return /memlock/i.test(s.error) ? "Low memlock limit" : "NPU error (see below)";
     }
     const has2x = !!rt.has_omni_2x_model;
-    const resHint = has2x ? "720p/576p" : "720p";
+    const is1440Target = cfg.upscale_target === "1440p";
+    const resHint = is1440Target ? "720p/900p" : (has2x ? "720p/576p" : "720p");
     if (s.state === "active" && s.app && s.fg_active) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
         const fgMs = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)}ms` : "";
         const isOmni = s.model === "xdna_omni";
         const isOmniPerf = s.model === "xdna_omni_2x";
+        const isOmni1440 = s.model === "xdna_omni_1440p";
         if (srTag) {
+            if (isOmni1440) return `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni 1440p`;
             if (isOmniPerf) return `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni Perf`;
             if (isOmni) return `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni`;
             return `${srTag} · ${rf}→${of} FPS · ${fgMs}`;
@@ -147,14 +150,17 @@ function statusSummary(st, game, isBenching) {
     }
     if (srTag) {
         const fps = Math.round(ls.out_fps || ls.real_fps || 0);
+        const usingOmni1440 = ls.sr_backend === "xdna_omni_1440p";
         const usingOmniPerf = ls.sr_backend === "xdna_omni_2x";
         const usingTsr = ls.sr_backend === "xdna_tsr_15x";
         const d = st.daemon || {};
-        const srMode = usingOmniPerf
-            ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms Omni Perf` : " · Omni Perf")
-            : (usingTsr
-                ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms TSR` : " · NPU TSR")
-                : (!d.running ? " · Spatial (daemon off)" : " · Spatial"));
+        const srMode = usingOmni1440
+            ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms Omni 1440p` : " · Omni 1440p")
+            : (usingOmniPerf
+                ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms Omni Perf` : " · Omni Perf")
+                : (usingTsr
+                    ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms TSR` : " · NPU TSR")
+                    : (!d.running ? " · Spatial (daemon off)" : " · Spatial")));
         return fps > 0 ? `${srTag} · ${fps} FPS${srMode}` : `${srTag}${srMode}`;
     }
     if (srWaitingRes) return `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set ${resHint})`;
@@ -302,19 +308,25 @@ function Content() {
     const showHint = !!(rt.npu_hint && !(npuErr && /memlock/i.test(npuErr) && /memlock/i.test(rt.npu_hint)));
 
     const hasPerf = !!rt.has_omni_2x_model;
-    const resLabel = hasPerf ? "720p (Quality) / 576p (Performance)" : "720p";
-    const srBackendLabel = (st.stats && st.stats.model === "xdna_omni_2x" && st.stats.fg_active) || ls.sr_backend === "xdna_omni_2x"
-        ? "XDNA-Omni Performance"
-        : ((st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active)
-            ? "XDNA-Omni Quality"
-            : (ls.sr_backend === "xdna_tsr_15x" ? "XDNA-TSR NPU" : "Spatial (Catmull-Rom)"));
+    const is1440Target = cfg.upscale_target === "1440p";
+    const targetResLabel = is1440Target ? "1440p" : "1080p";
+    const resLabel = is1440Target
+        ? "720p / 900p"
+        : (hasPerf ? "720p (Quality) / 576p (Performance)" : "720p");
+    const srBackendLabel = (st.stats && st.stats.model === "xdna_omni_1440p" && st.stats.fg_active) || ls.sr_backend === "xdna_omni_1440p"
+        ? "XDNA-Omni 1440p"
+        : ((st.stats && st.stats.model === "xdna_omni_2x" && st.stats.fg_active) || ls.sr_backend === "xdna_omni_2x"
+            ? "XDNA-Omni Performance"
+            : ((st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active)
+                ? "XDNA-Omni Quality"
+                : (ls.sr_backend === "xdna_tsr_15x" ? "XDNA-TSR NPU" : "Spatial (Catmull-Rom)")));
     const srDesc = ls.sr_active && ls.lr_w && ls.hr_w
         ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${srBackendLabel})`
         : (srWaitingRes
-            ? `Game is at ${ls.lr_w}×${ls.lr_h} — set game resolution below 1080p (e.g. ${hasPerf ? "720p or 576p" : "720p"})`
+            ? `Game is at ${ls.lr_w}×${ls.lr_h} — set game resolution below ${targetResLabel} (e.g. ${is1440Target ? "720p or 900p" : (hasPerf ? "720p or 576p" : "720p")})`
             : (cfg.enabled
-                ? `${resLabel} → 1080p neural upscaling + Frame Gen`
-                : `${resLabel} → 1080p neural upscaling on NPU`));
+                ? `${resLabel} → ${targetResLabel} neural upscaling + Frame Gen`
+                : `${resLabel} → ${targetResLabel} neural upscaling on NPU`));
 
     return h(React.Fragment, null,
         h(DFL.PanelSection, { title: game.id ? game.name : "Global Defaults" },
@@ -363,8 +375,17 @@ function Content() {
         h(Fold, {
             id: "adv",
             title: "Advanced",
-            summary: `${cfg.async_npu ? "Async NPU" : "Sync"} · ${cfg.hud_lock ? "HUD Lock" : "No HUD Lock"} · ${cfg.present_mode === "game" ? "Game VSync" : "FIFO"}`,
+            summary: `${is1440Target ? "1440p" : "1080p"} · ${cfg.async_npu ? "Async NPU" : "Sync"} · ${cfg.hud_lock ? "HUD Lock" : "No HUD Lock"} · ${cfg.present_mode === "game" ? "Game VSync" : "FIFO"}`,
         },
+            row("target_1440p", h(DFL.ToggleField, {
+                label: "1440p Upscale Target",
+                description: is1440Target
+                    ? "Native 720p/900p → 1440p on NPU (docked / 1440p screens)"
+                    : "1080p target (540p/576p/720p → 1080p handheld)",
+                checked: is1440Target,
+                disabled: controlsDisabled || !layerOk,
+                onChange: (v) => commitConfig(targetId, { upscale_target: v ? "1440p" : "auto" }),
+            })),
             row("pipeline", h(DFL.ToggleField, {
                 label: "Async NPU Pipeline",
                 description: cfg.async_npu ? "Overlaps NPU with GPU for max FPS" : "Low-latency sync (lower FPS)",

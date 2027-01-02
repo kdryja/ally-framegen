@@ -33,6 +33,7 @@ FILES = [
     ("models/xdna_tsr_15x_640x360_int8.onnx", 0o644),
     ("models/xdna_omni_v1_640x360_int8.onnx", 0o644),
     ("models/xdna_omni_2x_480x272_int8.onnx", 0o644),
+    ("models/xdna_omni_1440p_640x360_int8.onnx", 0o644),
 ]
 
 OPTIONAL_FILES = [

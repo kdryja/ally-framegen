@@ -13,7 +13,7 @@
       "xdna2",
       "omni"
     ],
-    "description": "AMD XDNA 2 NPU-powered 540p/576p/720p->1080p AI upscaling, single-pass fused SR+FG (XDNA-Omni Performance & Quality), and 2x/3x/4x frame generation Vulkan layer for Linux handhelds",
+    "description": "AMD XDNA 2 NPU-powered 1080p & native 1440p AI upscaling, single-pass fused SR+FG (XDNA-Omni Performance, Quality & 1440p), and 2x/3x/4x frame generation Vulkan layer for Linux handhelds",
     "image": ""
   }
 }
