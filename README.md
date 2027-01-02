@@ -41,9 +41,22 @@ Measured on a **ROG Xbox Ally X20** (Ryzen AI Z2 Extreme, `6×8` AIE2P, Linux `a
 | **FG only** | `XDNA-VFI v2` | Any res · `256×144` flow | `5.80` / `6.65 ms` | `9.1–9.9 ms` (17 W) | ~90 base FPS |
 | **SR + FG (Perf)** | `XDNA-Omni Performance` | `540p/576p → 1080p` + `240×135` flow | **`6.22` / `6.95 ms`** | `~10–11 ms` (15–21 W) | **~80+ base / 120 FPS** |
 | **SR only (720p)** | `XDNA-TSR v3` | `720p → 1080p` | `~7.4` / `~7.8 ms` | `~12.4 ms` (21 W) | ~70+ FPS |
-| **SR + FG (Quality)** | `XDNA-Omni Quality v3` | `720p → 1080p` + `320×180` flow | **`8.55` / `9.88 ms`** *(9.44 bat)* | `13.0–14.4 ms` (21 W) | **~60 base / 120 FPS 2×** |
+| **SR + FG (Quality)** | `XDNA-Omni Quality v3` | `720p → 1080p` + `320×180` flow | **`8.55` / `9.88 ms`** *(9.44 bat)* | `13.0–14.7 ms` (21–25 W) | **~60 base / 120 FPS 2×** |
 | **SR + FG (1440p)** | `XDNA-Omni 1440p` | `720p/900p → 1440p` + `320×180` flow | **`10.38` / `11.75 ms`** *(battery)* | *Docked / 1440p* | **~85 FPS bench (~120+ 2×)** |
 | *Old sequential SR+FG* | *TSR + VFI (2 passes)* | *`720p → 1080p` + `256×144` flow* | *`13.8` / `15.9 ms`* | *`~23.1 ms` (21 W)* | *~38 base FPS* |
+
+### Live In-Game Telemetry
+
+25-second gameplay capture (`26` one-second windows, `0` errors) in **Forza Horizon 6** on a **ROG Xbox Ally X20** (CachyOS `7.3.9-2-ogc-vrr`, battery @ `25 W` APU PPT, `XDNA-Omni Quality v3`, `1280×720 → 1920×1080` + `2×` FG, `RCAS 0.35`, `HUD Lock ON`):
+
+| Metric | Median | P5 – P95 | Min – Max |
+|---|---:|---:|---:|
+| **Base FPS (720p render)** | **47.5 FPS** | 41.1 – 49.5 | 37.0 – 49.6 |
+| **Output FPS (1080p presented)** | **95.0 FPS** | 82.1 – 99.1 | 74.0 – 99.2 |
+| **Effective Multiplier** | **2.000×** | 2.000× – 2.000× | 1.917× – 2.000× |
+| **Fused NPU Time (SR + VFI)** | **14.37 ms** | 14.13 – 14.66 ms | 14.09 – 14.67 ms |
+| **CPU Glue** | **1.46 ms** | 1.25 – 1.67 ms | 1.23 – 1.69 ms |
+| **Radeon 890M Busy** | **94.5%** | 92% – 97% | 92% – 98% |
 
 ---
 
