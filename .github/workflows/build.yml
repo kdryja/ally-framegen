@@ -115,6 +115,8 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,6 +135,11 @@ jobs:
         with:
           name: ally-framegen-${{ github.sha }}
           path: build
+
+      - name: Attest the Decky ZIP
+        uses: actions/attest@v4
+        with:
+          subject-path: build/ally-framegen.zip
 
       - name: Write release notes
         run: |
