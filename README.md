@@ -38,7 +38,7 @@ Measured on a **ROG Xbox Ally X20** (Ryzen AI Z2 Extreme, `6×8` AIE2P, Linux `a
 
 | Mode | Model | Input → Output | `--bench` NPU / Total | In-Game NPU | Effective Ceiling |
 |---|---|---|---:|---:|---:|
-| **FG only** | `XDNA-VFI v1` | Any res · `256×144` flow | `5.80` / `6.65 ms` | `9.1–9.9 ms` (17 W) | ~90 base FPS |
+| **FG only** | `XDNA-VFI v2` | Any res · `256×144` flow | `5.80` / `6.65 ms` | `9.1–9.9 ms` (17 W) | ~90 base FPS |
 | **SR + FG (Perf)** | `XDNA-Omni Performance` | `540p/576p → 1080p` + `240×135` flow | **`6.22` / `6.95 ms`** | `~10–11 ms` (15–21 W) | **~80+ base / 120 FPS** |
 | **SR only (720p)** | `XDNA-TSR v3` | `720p → 1080p` | `~7.4` / `~7.8 ms` | `~12.4 ms` (21 W) | ~70+ FPS |
 | **SR + FG (Quality)** | `XDNA-Omni Quality v3` | `720p → 1080p` + `320×180` flow | **`8.55` / `9.88 ms`** *(9.44 bat)* | `13.0–14.4 ms` (21 W) | **~60 base / 120 FPS 2×** |
@@ -149,7 +149,7 @@ All five models are pure power-of-two signed `XINT8` ONNX graphs (0 CPU fallback
 | **XDNA-Omni Performance** | `xdna_omni_2x_480x272_int8.onnx` | 998 KB | Games 576p `36.65 dB` (DISTS `0.0729`); Games 540p `36.26 dB` (DISTS `0.0691`); 576p TrueType HUD text `+0.89 dB` / `-14.6%` edge err; VFI `30.01 dB` (VM `29.38 dB`) |
 | **XDNA-Omni 1440p** | `xdna_omni_1440p_640x360_int8.onnx` | 972 KB | Native 720p→1440p `36.10 dB` (`+0.28 dB`, DISTS `-18.3%`); 900p→1440p `38.68 dB` (`+0.22 dB`); 720p→1440p TrueType HUD text `14.80 dB` (`+0.62 dB`, `-10.8%` edge err); VFI `30.16 dB` (VM `29.42 dB`) |
 | **XDNA-TSR v3** | `xdna_tsr_15x_640x360_int8.onnx` | 308 KB | Standalone 720p→1080p perceptual `DISTS + VGG + Log-rFFT` SR (`-46%` DISTS vs Catmull-Rom) |
-| **XDNA-VFI v1** | `xdna_vfi_v1_int8.onnx` | 1.24 MB | Vimeo-90K 2× `34.77 dB` (`0.9635` SSIM); 1080p 7-frame 2×/3×/4× `31.07 dB` (`0.9016` SSIM) |
+| **XDNA-VFI v2** | `xdna_vfi_v1_int8.onnx` | 1.24 MB | Vimeo-90K 2× `35.08 dB` (`0.9633` SSIM); 1080p 7-frame 2×/3×/4× `31.31 dB` (`0.9079` SSIM); TrueType HUD `0.978` F1 (`35.86 dB`); held-viewmodel occlusion `+0.43 dB` edge PSNR |
 
 Training and QAT export pipelines live in [`train/`](train/README.md), [`train_sr/`](train_sr/), and [`train_omni/`](train_omni/).
 

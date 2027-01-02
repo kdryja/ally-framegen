@@ -52,7 +52,7 @@
     <!-- Bottom Lane Box: Host Daemon + NPU -->
     <rect x="312" y="192" width="552" height="60" rx="10" fill="#1f172a" stroke="#fb923c" stroke-width="1.5"/>
     <text x="588" y="216" fill="#fff7ed" font-size="14.5" font-weight="700" text-anchor="middle">ally-fg-npud → Single-Pass XINT8 Model on AIE2P</text>
-    <text x="588" y="237" fill="#fdba74" font-size="11.5" text-anchor="middle">XDNA-Omni Perf · Quality · 1440p · TSR v3 · VFI v1 · 0% iGPU AI load</text>
+    <text x="588" y="237" fill="#fdba74" font-size="11.5" text-anchor="middle">XDNA-Omni Perf · Quality · 1440p · TSR v3 · VFI v2 · 0% iGPU AI load</text>
 
     <!-- Bottom right note -->
     <rect x="932" y="192" width="224" height="60" rx="10" fill="#1e293b" fill-opacity="0.75" stroke="#334155"/>
