@@ -49,10 +49,10 @@ Measured on a **ROG Xbox Ally X20** (Ryzen AI Z2 Extreme, `6×8` AIE2P, Linux `a
 
 ## Visual Comparison
 
-Unseen validation crops at **3× zoom** from `1024×576 → 1920×1080` (**XDNA-Omni Performance**, pure `XINT8` on NPU, `6.22 ms`):
+Unseen validation crops at **2× zoom** from `1280×720 → 1920×1080` (**XDNA-Omni Quality v3**, pure `XINT8` on NPU, `8.55 ms` fused SR + FG):
 
 <p align="center">
-  <img src="docs/visual_comparison.png" alt="3x Zoom Comparison: 576p Catmull-Rom vs XDNA-Omni Performance NPU INT8 vs Native 1080p" width="100%">
+  <img src="docs/visual_comparison.png" alt="2x Zoom Comparison: 720p Catmull-Rom vs XDNA-Omni Quality v3 NPU INT8 vs Native 1080p" width="100%">
 </p>
 
 ---
