@@ -47,11 +47,12 @@ function currentGame() {
 }
 
 // Debounced draft slider: keeps focus intact, never snaps back, and flushes pending edits on unmount.
-function useDraftSlider(send, gen, setSt, setErr, resetKey) {
+function useDraftSlider(send, gen, setSt, setErr, resetKey, targetIdRef, refresh) {
     const [draft, setDraft] = React.useState(null);
     const timer = React.useRef(null);
     const moves = React.useRef(0);
     const pending = React.useRef(null);
+    const mounted = React.useRef(true);
     React.useEffect(() => {
         if (timer.current) {
             clearTimeout(timer.current);
@@ -62,6 +63,8 @@ function useDraftSlider(send, gen, setSt, setErr, resetKey) {
         setDraft(null);
     }, [resetKey]);
     React.useEffect(() => () => {
+        mounted.current = false;
+        moves.current++;
         if (timer.current) {
             clearTimeout(timer.current);
             timer.current = null;
@@ -90,8 +93,13 @@ function useDraftSlider(send, gen, setSt, setErr, resetKey) {
             } catch (e) {
                 error = String(e);
             }
-            if (move !== moves.current) return;
+            if (!mounted.current || move !== moves.current) return;
             if (gen.current === started) {
+                if (next && targetIdRef && (next.game_id ?? null) !== (targetIdRef.current ?? null)) {
+                    setDraft(null);
+                    if (refresh) refresh();
+                    return;
+                }
                 gen.current++;
                 if (next) {
                     lastState = next;
@@ -123,47 +131,58 @@ function statusSummary(st, game, isBenching) {
     if (isBenching || st.benching) return "Benchmarking NPU…";
     const ls = st.layer_stats || {};
     const cfg = st.config || {};
-    const srTag = ls.sr_active && ls.lr_h && ls.hr_h ? `${ls.lr_h}p→${ls.hr_h}p` : null;
-    const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && ls.lr_w && ls.lr_h;
+    const d = st.daemon || {};
     const s = st.stats || {};
     if (s.state === "error" && s.error) {
         return /memlock/i.test(s.error) ? "Low memlock limit" : "NPU error (see below)";
     }
+    const srTag = ls.sr_active && ls.lr_h && ls.hr_h ? `${ls.lr_h}p→${ls.hr_h}p` : null;
+    const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && !!ls.lr_w && !!ls.lr_h;
     const has2x = !!rt.has_omni_2x_model;
     const is1440Target = cfg.upscale_target === "1440p";
+    const targetH = is1440Target ? 1440 : 1080;
+    const gameTooHighForSr = srWaitingRes && ls.lr_h >= targetH;
     const resHint = is1440Target ? "720p/900p" : (has2x ? "720p/576p" : "720p");
+
     if (s.state === "active" && s.app && s.fg_active) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
         const fgMs = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)}ms` : "";
-        const isOmni = s.model === "xdna_omni";
-        const isOmniPerf = s.model === "xdna_omni_2x";
-        const isOmni1440 = s.model === "xdna_omni_1440p";
         if (srTag) {
-            if (isOmni1440) return `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni 1440p`;
-            if (isOmniPerf) return `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni Perf`;
-            if (isOmni) return `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni`;
-            return `${srTag} · ${rf}→${of} FPS · ${fgMs}`;
+            // Explicit layer_stats.sr_backend ALWAYS takes precedence over daemon stats.model
+            const b = ls.sr_backend;
+            let tag = "";
+            if (b === "catmull_rcas") tag = "Spatial";
+            else if (b === "xdna_omni_1440p" || (!b && s.model === "xdna_omni_1440p")) tag = "Omni 1440p";
+            else if (b === "xdna_omni_2x" || (!b && s.model === "xdna_omni_2x")) tag = "Omni Perf";
+            else if (b === "xdna_omni" || (!b && s.model === "xdna_omni")) tag = "Omni";
+            else if (b === "xdna_tsr_15x") tag = "TSR";
+            const tail = [fgMs, tag].filter(Boolean).join(" ");
+            return [srTag, `${rf}→${of} FPS`, tail].filter(Boolean).join(" · ");
         }
-        if (srWaitingRes) return `${rf}→${of} FPS (SR waiting: set ${resHint})`;
+        if (srWaitingRes) {
+            return gameTooHighForSr
+                ? `${rf}→${of} FPS (SR waiting: set ${resHint})`
+                : `${rf}→${of} FPS (SR pending)`;
+        }
         return `${rf} → ${of} FPS · ${fgMs || "idle"}`;
     }
     if (srTag) {
         const fps = Math.round(ls.out_fps || ls.real_fps || 0);
         const usingOmni1440 = ls.sr_backend === "xdna_omni_1440p";
         const usingOmniPerf = ls.sr_backend === "xdna_omni_2x";
+        const usingOmni = ls.sr_backend === "xdna_omni";
         const usingTsr = ls.sr_backend === "xdna_tsr_15x";
-        const d = st.daemon || {};
-        const srMode = usingOmni1440
-            ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms Omni 1440p` : " · Omni 1440p")
-            : (usingOmniPerf
-                ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms Omni Perf` : " · Omni Perf")
-                : (usingTsr
-                    ? (ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms TSR` : " · NPU TSR")
-                    : (!d.running ? " · Spatial (daemon off)" : " · Spatial")));
+        const srMs = ls.sr_npu_ms ? `${Number(ls.sr_npu_ms).toFixed(1)}ms` : "";
+        let srMode;
+        if (usingOmni1440) srMode = srMs ? ` · ${srMs} Omni 1440p` : " · Omni 1440p";
+        else if (usingOmniPerf) srMode = srMs ? ` · ${srMs} Omni Perf` : " · Omni Perf";
+        else if (usingOmni) srMode = srMs ? ` · ${srMs} Omni` : " · Omni";
+        else if (usingTsr) srMode = srMs ? ` · ${srMs} TSR` : " · NPU TSR";
+        else srMode = !d.running ? " · Spatial (daemon off)" : " · Spatial";
         return fps > 0 ? `${srTag} · ${fps} FPS${srMode}` : `${srTag}${srMode}`;
     }
-    if (srWaitingRes) return `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set ${resHint})`;
+    // Report hardware / runtime / daemon blockers BEFORE waiting-for-resolution hints
     if (rt.npu_status === "permission") return "NPU permission denied";
     if (!rt.has_npu_dev) {
         if (rt.npu_status === "blacklisted") return "amdxdna driver blacklisted";
@@ -175,9 +194,15 @@ function statusSummary(st, game, isBenching) {
         return "No AMD XDNA 2 NPU";
     }
     if (!rt.ready) return "NPU runtime not installed";
-    const d = st.daemon || {};
     if (!d.running) return "Daemon stopped";
-    if (s.state === "active" && s.app) return "Off (passthrough)";
+    if (srWaitingRes) {
+        return gameTooHighForSr
+            ? `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set ${resHint})`
+            : `SR pending (${ls.lr_w}×${ls.lr_h} — restart/recreate)`;
+    }
+    if (s.state === "active" && s.app) {
+        return s.sr_active ? "NPU Upscaling active" : "Off (passthrough)";
+    }
     if (game.id) {
         if (cfg.upscale_enabled && cfg.enabled) return "Armed (XDNA-Omni SR + FG)";
         if (cfg.upscale_enabled) return "Armed (NPU Upscaling)";
@@ -212,6 +237,8 @@ function Content() {
     const visible = useQAMVisible();
     const game = currentGame();
     const targetId = game.id;
+    const targetIdRef = React.useRef(targetId);
+    targetIdRef.current = targetId;
 
     const refresh = async () => {
         const started = gen.current;
@@ -245,6 +272,10 @@ function Content() {
         });
         setConfig(patch, targetGameId, targetId).then((next) => {
             if (gen.current === started) {
+                if (next && (next.game_id ?? null) !== (targetIdRef.current ?? null)) {
+                    refresh();
+                    return;
+                }
                 gen.current++;
                 lastState = next;
                 setSt(next);
@@ -263,6 +294,10 @@ function Content() {
         try {
             const next = await promiseFn();
             if (gen.current === started) {
+                if (next && (next.game_id ?? null) !== (targetIdRef.current ?? null)) {
+                    refresh();
+                    return;
+                }
                 gen.current++;
                 lastState = next;
                 setSt(next);
@@ -277,11 +312,11 @@ function Content() {
 
     const [multDraft, onMult] = useDraftSlider(
         (v) => setConfig({ multiplier: v }, targetId, targetId),
-        gen, setSt, setErr, targetId,
+        gen, setSt, setErr, targetId, targetIdRef, refresh,
     );
     const [gMultDraft, onGMult] = useDraftSlider(
-        (v) => setConfig({ multiplier: v }, null, targetId),
-        gen, setSt, setErr, "global",
+        (v) => setConfig({ multiplier: v }, null, targetIdRef.current),
+        gen, setSt, setErr, "global", targetIdRef, refresh,
     );
 
     if (!st) {
@@ -300,30 +335,43 @@ function Content() {
     const ready = !!rt.ready;
     const controlsDisabled = !ready || staleGame;
     const npuErr = (st.stats && st.stats.state === "error" && st.stats.error) ? st.stats.error : null;
-    const isActive = !npuErr && ((st.stats && st.stats.state === "active" && st.stats.fg_active) || !!ls.sr_active);
-    const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && !!ls.lr_w && !!ls.lr_h;
-    const activeColor = err || rt.install_error || npuErr
-        ? "#ff6b6b"
-        : (srWaitingRes && !isActive ? "#f5c542" : (isActive ? "#58f287" : undefined));
+    const hasBlocker = !ready || !daemon.running || rt.npu_status !== "ok";
+    const isActive = !npuErr && !rt.installing && !isBenching
+        && ((st.stats && st.stats.state === "active" && (st.stats.fg_active || st.stats.sr_active)) || !!ls.sr_active);
+    const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && !!ls.lr_w && !!ls.lr_h
+        && !hasBlocker && !rt.installing && !isBenching;
+    const activeColor = (rt.installing || isBenching)
+        ? undefined
+        : (err || rt.install_error || npuErr
+            ? "#ff6b6b"
+            : (isActive ? "#58f287" : (srWaitingRes ? "#f5c542" : undefined)));
     const showHint = !!(rt.npu_hint && !(npuErr && /memlock/i.test(npuErr) && /memlock/i.test(rt.npu_hint)));
 
     const hasPerf = !!rt.has_omni_2x_model;
+    const has1440 = !!rt.has_omni_1440p_model;
     const is1440Target = cfg.upscale_target === "1440p";
+    const targetH = is1440Target ? 1440 : 1080;
+    const gameTooHighForSr = srWaitingRes && ls.lr_h >= targetH;
     const targetResLabel = is1440Target ? "1440p" : "1080p";
     const resLabel = is1440Target
         ? "720p / 900p"
         : (hasPerf ? "720p (Quality) / 576p (Performance)" : "720p");
-    const srBackendLabel = (st.stats && st.stats.model === "xdna_omni_1440p" && st.stats.fg_active) || ls.sr_backend === "xdna_omni_1440p"
-        ? "XDNA-Omni 1440p"
-        : ((st.stats && st.stats.model === "xdna_omni_2x" && st.stats.fg_active) || ls.sr_backend === "xdna_omni_2x"
-            ? "XDNA-Omni Performance"
-            : ((st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active)
-                ? "XDNA-Omni Quality"
-                : (ls.sr_backend === "xdna_tsr_15x" ? "XDNA-TSR NPU" : "Spatial (Catmull-Rom)")));
+    const srBackend = ls.sr_backend;
+    const srBackendLabel = srBackend === "catmull_rcas"
+        ? "Spatial (Catmull-Rom)"
+        : ((srBackend === "xdna_omni_1440p" || (!srBackend && st.stats && st.stats.model === "xdna_omni_1440p" && st.stats.fg_active))
+            ? "XDNA-Omni 1440p"
+            : ((srBackend === "xdna_omni_2x" || (!srBackend && st.stats && st.stats.model === "xdna_omni_2x" && st.stats.fg_active))
+                ? "XDNA-Omni Performance"
+                : ((srBackend === "xdna_omni" || (!srBackend && st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active))
+                    ? "XDNA-Omni Quality"
+                    : (srBackend === "xdna_tsr_15x" ? "XDNA-TSR NPU" : "Spatial (Catmull-Rom)"))));
     const srDesc = ls.sr_active && ls.lr_w && ls.hr_w
         ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${srBackendLabel})`
         : (srWaitingRes
-            ? `Game is at ${ls.lr_w}×${ls.lr_h} — set game resolution below ${targetResLabel} (e.g. ${is1440Target ? "720p or 900p" : (hasPerf ? "720p or 576p" : "720p")})`
+            ? (gameTooHighForSr
+                ? `Game is at ${ls.lr_w}×${ls.lr_h} — set game resolution below ${targetResLabel} (e.g. ${is1440Target ? "720p or 900p" : (hasPerf ? "720p or 576p" : "720p")})`
+                : `Game is at ${ls.lr_w}×${ls.lr_h} — SR pending swapchain recreate / Gamescope bypass`)
             : (cfg.enabled
                 ? `${resLabel} → ${targetResLabel} neural upscaling + Frame Gen`
                 : `${resLabel} → ${targetResLabel} neural upscaling on NPU`));
@@ -346,7 +394,7 @@ function Content() {
                 label: "NPU Upscaling",
                 description: srDesc,
                 checked: !!cfg.upscale_enabled,
-                disabled: controlsDisabled || !layerOk,
+                disabled: staleGame || ((!ready || !layerOk) && !cfg.upscale_enabled),
                 onChange: (v) => commitConfig(targetId, { upscale_enabled: v }),
             })),
             row("enabled", h(DFL.ToggleField, {
@@ -355,7 +403,7 @@ function Content() {
                     ? "Fused single-pass XDNA-Omni (SR + FG)"
                     : "2× / 3× / 4× optical-flow Frame Gen on NPU",
                 checked: !!cfg.enabled,
-                disabled: controlsDisabled,
+                disabled: staleGame || ((!ready || !layerOk) && !cfg.enabled),
                 onChange: (v) => commitConfig(targetId, { enabled: v }),
             })),
             cfg.enabled
@@ -380,10 +428,12 @@ function Content() {
             row("target_1440p", h(DFL.ToggleField, {
                 label: "1440p Upscale Target",
                 description: is1440Target
-                    ? "Native 720p/900p → 1440p on NPU (docked / 1440p screens)"
+                    ? (has1440
+                        ? "Native 720p/900p → 1440p on NPU (docked / 1440p screens)"
+                        : "1440p spatial fallback (XDNA-Omni 1440p model missing)")
                     : "1080p target (540p/576p/720p → 1080p handheld)",
                 checked: is1440Target,
-                disabled: controlsDisabled || !layerOk,
+                disabled: staleGame || ((!ready || !layerOk) && !is1440Target),
                 onChange: (v) => commitConfig(targetId, { upscale_target: v ? "1440p" : "auto" }),
             })),
             row("pipeline", h(DFL.ToggleField, {
@@ -422,13 +472,13 @@ function Content() {
                 row("g_sr_enabled", h(DFL.ToggleField, {
                     label: "Default NPU Upscaling",
                     checked: !!gcfg.upscale_enabled,
-                    disabled: controlsDisabled || !layerOk,
+                    disabled: staleGame || ((!ready || !layerOk) && !gcfg.upscale_enabled),
                     onChange: (v) => commitConfig(null, { upscale_enabled: v }),
                 })),
                 row("g_enabled", h(DFL.ToggleField, {
                     label: "Auto-Enable Frame Gen",
                     checked: !!gcfg.enabled,
-                    disabled: controlsDisabled,
+                    disabled: staleGame || ((!ready || !layerOk) && !gcfg.enabled),
                     onChange: (v) => commitConfig(null, { enabled: v }),
                 })),
                 row("g_mult", h(DFL.SliderField, {

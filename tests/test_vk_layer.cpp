@@ -3,17 +3,26 @@
 
 #define VK_NO_PROTOTYPES
 #include "../common/config.hpp"
+#include "../common/ipc.hpp"
 #include "../third_party/include/vulkan/vk_layer.h"
 #include "../third_party/include/vulkan/vulkan.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <string>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -55,10 +64,12 @@ std::vector<VkSwapchainCreateInfoKHR> g_all_sc_cis;
 uint64_t g_next_sc_handle = 100;
 uint64_t g_next_vk_handle = 2000;
 VkExtent2D g_mock_current_extent = {1280, 720};
+VkExtent2D g_mock_max_extent = {3840, 2160};
 VkResult g_mock_acquire_result = VK_SUCCESS;
 VkResult g_mock_present_result = VK_SUCCESS;
-int g_present_calls = 0;
+std::atomic<int> g_present_calls{0};
 int g_queue_wait_idle_calls = 0;
+int g_device_wait_idle_calls = 0;
 int g_destroyed_sems = 0;
 int g_destroy_surface_calls = 0;
 FakeDispatchable g_cmd_bufs[128];
@@ -147,7 +158,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     pCaps->maxImageCount = 0; // unlimited (like Gamescope / Xwayland)
     pCaps->currentExtent = g_mock_current_extent;
     pCaps->minImageExtent = {1, 1};
-    pCaps->maxImageExtent = {3840, 2160};
+    pCaps->maxImageExtent = g_mock_max_extent;
     pCaps->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                                | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                                | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -245,8 +256,13 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkGetSwapchainImagesKHR(
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) {
-    g_present_calls++;
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR* pPI) {
+    g_present_calls.fetch_add(1, std::memory_order_relaxed);
+    if (pPI && pPI->pResults) {
+        for (uint32_t i = 0; i < pPI->swapchainCount; ++i) {
+            pPI->pResults[i] = g_mock_present_result;
+        }
+    }
     return g_mock_present_result;
 }
 
@@ -255,6 +271,7 @@ VKAPI_ATTR void VKAPI_CALL mock_vkDestroySurfaceKHR(VkInstance, VkSurfaceKHR, co
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mock_vkDeviceWaitIdle(VkDevice) {
+    g_device_wait_idle_calls++;
     return VK_SUCCESS;
 }
 
@@ -814,7 +831,8 @@ int main(int argc, char** argv) {
     VkSwapchainKHR sc_sr = VK_NULL_HANDLE;
     assert(fnCreateSC(dev_sc, &sc_sr_ci, nullptr, &sc_sr) == VK_SUCCESS);
     assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
-    assert(g_created_images == 3 && g_created_views == 3 && g_alloc_mem == 3);
+    // 3 virtual LR images + 6 views (3 SRGB + 3 paired UNORM views for perceptual shader sampling)
+    assert(g_created_images == 3 && g_created_views == 6 && g_alloc_mem == 3);
     assert(g_saw_view_usage && g_last_view_usage.usage == VK_IMAGE_USAGE_SAMPLED_BIT);
 
     // GetSwapchainImagesKHR returns virtual LR handles (>= 2000), not real HR handles (1000..1002)
@@ -838,7 +856,7 @@ int main(int argc, char** argv) {
 
     // Destroying virtual SR swapchain must synchronously free all virtual LR images/views/memory
     fnDestroySC(dev_sc, sc_sr, nullptr);
-    assert(g_destroyed_images == 3 && g_destroyed_views == 3 && g_free_mem == 3);
+    assert(g_destroyed_images == 3 && g_destroyed_views == 6 && g_free_mem == 3);
 
     // 12b. Per-surface SR disable isolation + NEVER present UNDEFINED sc_images on failed virtual_sr init
     {
@@ -931,9 +949,9 @@ int main(int argc, char** argv) {
         assert(gs_res == VK_SUBOPTIMAL_KHR);
         pi_gs.pNext = nullptr;
 
-        // Genuine X11 resize (currentExtent changed to 1920x1080 != lr_extent 1280x720):
-        // MUST pass OUT_OF_DATE through AND signal any unsignaled VK_EXT_swapchain_maintenance1
-        // present fence so vkd3d-proton's vkWaitForFences(UINT64_MAX) never deadlocks!
+        // Genuine resize (currentExtent changed to 1920x1080 != lr_extent 1280x720):
+        // MUST pass OUT_OF_DATE through WITHOUT illegally double-submitting ood_fence (VUID-vkQueueSubmit-fence-00064)
+        // and WITHOUT destroying the WSI wait semaphore before vkDestroySwapchainKHR (VUID-vkDestroySemaphore-semaphore-05149)!
         g_mock_current_extent = {1920, 1080};
         VkFence ood_fence = reinterpret_cast<VkFence>(10001);
         VkSwapchainPresentFenceInfoEXT ood_pf{};
@@ -942,8 +960,10 @@ int main(int argc, char** argv) {
         ood_pf.pFences = &ood_fence;
         pi_gs.pNext = &ood_pf;
         g_signaled_fences.clear();
+        int sem_dest_before = g_destroyed_sems;
         assert(fnPresent(q_gfx, &pi_gs) == VK_ERROR_OUT_OF_DATE_KHR);
-        assert(mock_vkGetFenceStatus(dev_sc, ood_fence) == VK_SUCCESS);
+        assert(mock_vkGetFenceStatus(dev_sc, ood_fence) == VK_NOT_READY);
+        assert(g_destroyed_sems == sem_dest_before);
         pi_gs.pNext = nullptr;
 
         // Wayland dynamic extent (0xFFFFFFFF, 0xFFFFFFFF): MUST NOT mask OUT_OF_DATE!
@@ -972,7 +992,7 @@ int main(int argc, char** argv) {
         VkSwapchainKHR sc_540 = VK_NULL_HANDLE;
         assert(fnCreateSC(dev_sc, &sc_540_ci, nullptr, &sc_540) == VK_SUCCESS);
         assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
-        assert(g_created_images == 3 && g_created_views == 3 && g_alloc_mem == 3);
+        assert(g_created_images == 3 && g_created_views == 6 && g_alloc_mem == 3);
 
         uint32_t idx540 = 0;
         VkResult res540 = VK_SUCCESS;
@@ -1012,8 +1032,11 @@ int main(int argc, char** argv) {
         auto fnDestroySurf = reinterpret_cast<PFN_vkDestroySurfaceKHR>(gipa(inst, "vkDestroySurfaceKHR"));
         assert(fnCreateXcb != nullptr && fnDestroySurf != nullptr);
 
+        const char* orig_disp_env = std::getenv("DISPLAY");
+        std::string saved_disp = orig_disp_env ? orig_disp_env : "";
+        unsetenv("DISPLAY");
         setenv("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0", 1);
-        unsetenv("ENABLE_GAMESCOPE_WSI");
+        setenv("ENABLE_GAMESCOPE_WSI", "1", 1);
         write_cfg(cfg_path, false, true);
 
         MockVkXcbSurfaceCreateInfoKHR xcb_ci{};
@@ -1049,6 +1072,8 @@ int main(int argc, char** argv) {
         // Destroying surface clears non-bypass cooldown & x11 surface map cleanly
         fnDestroySurf(inst, xcb_surf, nullptr);
         unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+        unsetenv("ENABLE_GAMESCOPE_WSI");
+        if (!saved_disp.empty()) setenv("DISPLAY", saved_disp.c_str(), 1);
     }
 
     // 12f. Native 1440p Virtual SR (720p/900p/1080p -> 2560x1440, XDNA-Omni 1440p) + clean teardown:
@@ -1067,7 +1092,7 @@ int main(int argc, char** argv) {
         VkSwapchainKHR sc_1440 = VK_NULL_HANDLE;
         assert(fnCreateSC(dev_sc, &sc_1440_ci, nullptr, &sc_1440) == VK_SUCCESS);
         assert(g_last_sc_ci.imageExtent.width == 2560 && g_last_sc_ci.imageExtent.height == 1440);
-        assert(g_created_images == 3 && g_created_views == 3 && g_alloc_mem == 3);
+        assert(g_created_images == 3 && g_created_views == 6 && g_alloc_mem == 3);
 
         uint32_t idx1440 = 0;
         VkResult res1440 = VK_SUCCESS;
@@ -1092,6 +1117,80 @@ int main(int argc, char** argv) {
         assert(g_created_images == g_destroyed_images);
         assert(g_created_views == g_destroyed_views);
         assert(g_alloc_mem == g_free_mem);
+    }
+
+    // 12g. 1366x768 / 1360x768 / 854x480 snap to 1920x1080 + 16:10 1280x800->1920x1200 + tiny <512x288 untouched:
+    {
+        write_cfg(cfg_path, false, true);
+        for (VkExtent2D snap_lr : std::vector<VkExtent2D>{{1366, 768}, {1360, 768}, {854, 480}}) {
+            VkSwapchainCreateInfoKHR ci_s = sc_sr_ci;
+            ci_s.surface = reinterpret_cast<VkSurfaceKHR>(1);
+            ci_s.imageExtent = snap_lr;
+            VkSwapchainKHR sc_s = VK_NULL_HANDLE;
+            assert(fnCreateSC(dev_sc, &ci_s, nullptr, &sc_s) == VK_SUCCESS);
+            assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+            fnDestroySC(dev_sc, sc_s, nullptr);
+        }
+        // 16:10 1280x800: fits 1728x1080 on 16:9 cap, or 1920x1200 on 16:10 (1920x1200) panel cap!
+        {
+            VkSwapchainCreateInfoKHR ci_1610 = sc_sr_ci;
+            ci_1610.surface = reinterpret_cast<VkSurfaceKHR>(1);
+            ci_1610.imageExtent = {1280, 800};
+            VkSwapchainKHR sc_1610 = VK_NULL_HANDLE;
+            assert(fnCreateSC(dev_sc, &ci_1610, nullptr, &sc_1610) == VK_SUCCESS);
+            assert(g_last_sc_ci.imageExtent.width == 1728 && g_last_sc_ci.imageExtent.height == 1080);
+            fnDestroySC(dev_sc, sc_1610, nullptr);
+
+            g_mock_max_extent = {1920, 1200};
+            assert(fnCreateSC(dev_sc, &ci_1610, nullptr, &sc_1610) == VK_SUCCESS);
+            assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1200);
+            fnDestroySC(dev_sc, sc_1610, nullptr);
+            g_mock_max_extent = {3840, 2160};
+        }
+        // Tiny splash/launcher swapchain (< 512x288) with FG=1 MUST NOT mutate minImageCount/presentMode!
+        write_cfg(cfg_path, true, false);
+        VkSwapchainCreateInfoKHR ci_tiny = sc_ci;
+        ci_tiny.imageExtent = {320, 240};
+        ci_tiny.minImageCount = 3;
+        ci_tiny.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        VkSwapchainKHR sc_tiny = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &ci_tiny, nullptr, &sc_tiny) == VK_SUCCESS);
+        assert(g_last_sc_ci.minImageCount == 3);
+        assert(g_last_sc_ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR);
+        fnDestroySC(dev_sc, sc_tiny, nullptr);
+    }
+
+    // 12h. Multi-swapchain VkPresentInfoKHR fanout (2 virtual SR swapchains, ZERO vkDeviceWaitIdle!)
+    {
+        write_cfg(cfg_path, false, true);
+        VkSwapchainCreateInfoKHR ci_a = sc_sr_ci;
+        ci_a.surface = reinterpret_cast<VkSurfaceKHR>(1);
+        ci_a.imageExtent = {1280, 720};
+        VkSwapchainCreateInfoKHR ci_b = sc_sr_ci;
+        ci_b.surface = reinterpret_cast<VkSurfaceKHR>(3);
+        ci_b.imageExtent = {1280, 720};
+        VkSwapchainKHR sc_a = VK_NULL_HANDLE, sc_b = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &ci_a, nullptr, &sc_a) == VK_SUCCESS);
+        assert(fnCreateSC(dev_sc, &ci_b, nullptr, &sc_b) == VK_SUCCESS);
+
+        VkSwapchainKHR scs[2] = {sc_a, sc_b};
+        uint32_t idxs[2] = {0, 0};
+        VkResult ress[2] = {VK_ERROR_UNKNOWN, VK_ERROR_UNKNOWN};
+        VkPresentInfoKHR pi_multi{};
+        pi_multi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi_multi.swapchainCount = 2;
+        pi_multi.pSwapchains = scs;
+        pi_multi.pImageIndices = idxs;
+        pi_multi.pResults = ress;
+        int dwi_before = g_device_wait_idle_calls;
+        int pres_before = g_present_calls.load();
+        assert(fnPresent(q_gfx, &pi_multi) == VK_SUCCESS);
+        assert(ress[0] == VK_SUCCESS && ress[1] == VK_SUCCESS);
+        assert(g_present_calls.load() == pres_before + 2);
+        assert(g_device_wait_idle_calls == dwi_before);
+
+        fnDestroySC(dev_sc, sc_a, nullptr);
+        fnDestroySC(dev_sc, sc_b, nullptr);
     }
 
     // 13. Config parser hardening: NaN/inf sharpness, locale-independent ASCII float parsing,
@@ -1136,6 +1235,175 @@ int main(int argc, char** argv) {
         assert(std::isfinite(cw.get().upscale_sharpness));
     }
 
+    // 13b. Config specificity: SteamAppId ALWAYS beats exe_name regardless of INI section order!
+    {
+        std::ofstream f(cfg_path);
+        f << "[global]\n"
+          << "enabled = 0\n"
+          << "multiplier = 2\n"
+          << "[app:2246340]\n"
+          << "enabled = 1\n"
+          << "multiplier = 3\n"
+          << "[app:game.exe]\n"
+          << "enabled = 0\n"
+          << "multiplier = 4\n";
+    }
+    {
+        // Note: load_config takes most-specific first (SteamAppId before exe_name)
+        allyfg::Config c = allyfg::load_config({"2246340", "game.exe"});
+        assert(c.enabled == true);
+        assert(c.multiplier == 3);
+    }
+
+    // 14. In-process mock IPC v5 daemon ('V' NAK + 'K' ACK) + Paced Presenter Thread teardown test!
+    {
+        std::string sock_path = "/tmp/ally_fg_test_sock_" + std::to_string(getpid()) + ".sock";
+        unlink(sock_path.c_str());
+        int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert(lfd >= 0);
+        struct sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        std::strncpy(sa.sun_path, sock_path.c_str(), sizeof(sa.sun_path) - 1);
+        assert(bind(lfd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0);
+        assert(listen(lfd, 4) == 0);
+
+        std::atomic<bool> srv_stop{false};
+        std::atomic<int> srv_handshakes{0};
+        std::atomic<int> srv_reqs{0};
+        std::thread srv([&]() {
+            auto recv_fd = [](int fd) -> int {
+                char b = 0;
+                struct iovec iov{&b, 1};
+                alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))] = {};
+                struct msghdr msg{};
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf;
+                msg.msg_controllen = sizeof(cbuf);
+                if (recvmsg(fd, &msg, MSG_CMSG_CLOEXEC) <= 0 || b != 'H') return -1;
+                for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                        int mfd = -1;
+                        std::memcpy(&mfd, CMSG_DATA(c), sizeof(int));
+                        return mfd;
+                    }
+                }
+                return -1;
+            };
+            while (!srv_stop.load()) {
+                struct timeval tv{0, 100000};
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(lfd, &rfds);
+                if (select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                int cfd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd < 0) continue;
+                setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                int mfd = recv_fd(cfd);
+                int hs = srv_handshakes.fetch_add(1);
+                if (mfd < 0) { close(cfd); continue; }
+                struct stat st{};
+                assert(fstat(mfd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(allyfg::ShmRegion)));
+                int seals = fcntl(mfd, F_GET_SEALS);
+                assert(seals >= 0 && (seals & F_SEAL_SHRINK) != 0);
+                auto* reg = static_cast<allyfg::ShmRegion*>(
+                    mmap(nullptr, sizeof(allyfg::ShmRegion), PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0));
+                assert(reg != MAP_FAILED && reg->magic == allyfg::IPC_MAGIC && reg->version == allyfg::IPC_VERSION);
+                if (hs == 0) {
+                    // First connection: send 'V' version NAK to verify clean disconnect without hang!
+                    char nak = 'V';
+                    (void)send(cfd, &nak, 1, MSG_NOSIGNAL);
+                    munmap(reg, sizeof(allyfg::ShmRegion));
+                    close(mfd);
+                    close(cfd);
+                    continue;
+                }
+                reg->has_sr_model = allyfg::CAP_SR_OMNI;
+                __atomic_store_n(&reg->loaded_models, allyfg::LOADED_VFI | allyfg::LOADED_OMNI, __ATOMIC_RELEASE);
+                char ack = 'K';
+                assert(send(cfd, &ack, 1, MSG_NOSIGNAL) == 1);
+                while (!srv_stop.load()) {
+                    allyfg::IpcReq req{};
+                    ssize_t r = recv(cfd, &req, sizeof(req), MSG_WAITALL);
+                    if (r != static_cast<ssize_t>(sizeof(req))) {
+                        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+                        break;
+                    }
+                    srv_reqs.fetch_add(1);
+                    allyfg::IpcResp resp{0, req.slot};
+                    if (req.op == allyfg::OP_PROCESS && req.slot < allyfg::SHM_SLOTS) {
+                        auto& slot = reg->slots[req.slot];
+                        slot.status = 0;
+                        slot.ready = 1;
+                        slot.scene_cut = 0;
+                        slot.is_static = 0;
+                        slot.resp_seq = slot.seq;
+                        slot.out_model_id = allyfg::MODEL_XDNA_VFI;
+                        slot.out_w = allyfg::XV_OUT_W;
+                        slot.out_h = allyfg::XV_OUT_H;
+                        slot.out_planes = allyfg::XV_PLANES;
+                        slot.npu_ms = 5.0f;
+                    }
+                    if (send(cfd, &resp, sizeof(resp), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(resp))) break;
+                }
+                munmap(reg, sizeof(allyfg::ShmRegion));
+                close(mfd);
+                close(cfd);
+            }
+        });
+
+        setenv("ALLY_FG_SOCKET", sock_path.c_str(), 1);
+        {
+            std::ofstream f(cfg_path);
+            f << "[global]\n"
+              << "enabled = 1\n"
+              << "multiplier = 2\n"
+              << "async_npu = 0\n"
+              << "upscale_enabled = 0\n"
+              << "present_mode = fifo\n";
+        }
+
+        VkSwapchainCreateInfoKHR sc_ipc_ci = sc_ci;
+        sc_ipc_ci.surface = reinterpret_cast<VkSurfaceKHR>(4);
+        sc_ipc_ci.imageExtent = {1280, 720};
+        // 14a. First swapchain hits 'V' NAK -> layer gracefully falls back to passthrough without hanging!
+        VkSwapchainKHR sc_ipc_nak = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_ipc_ci, nullptr, &sc_ipc_nak) == VK_SUCCESS);
+        uint32_t ipc_idx = 0;
+        VkResult ipc_res = VK_ERROR_UNKNOWN;
+        VkPresentInfoKHR pi_ipc{};
+        pi_ipc.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi_ipc.swapchainCount = 1;
+        pi_ipc.pSwapchains = &sc_ipc_nak;
+        pi_ipc.pImageIndices = &ipc_idx;
+        pi_ipc.pResults = &ipc_res;
+        assert(fnPresent(q_gfx, &pi_ipc) == VK_SUCCESS);
+        assert(srv_handshakes.load() >= 1);
+        fnDestroySC(dev_sc, sc_ipc_nak, nullptr);
+
+        // 14b. Second swapchain connects cleanly ('K' ACK), runs OP_PROCESS + compute composite + Paced Presenter Thread!
+        VkSwapchainKHR sc_ipc = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_ipc_ci, nullptr, &sc_ipc) == VK_SUCCESS);
+        pi_ipc.pSwapchains = &sc_ipc;
+        int pres_before = g_present_calls.load();
+        for (int f = 0; f < 4; ++f) {
+            usleep(16000); // ~60 FPS real cadence so pacer computes realistic T_real
+            assert(fnPresent(q_gfx, &pi_ipc) == VK_SUCCESS);
+        }
+        // Destroy swapchain drains & joins Paced Presenter Thread cleanly!
+        fnDestroySC(dev_sc, sc_ipc, nullptr);
+        assert(srv_handshakes.load() >= 2);
+        assert(srv_reqs.load() >= 3);
+        // At 2x multiplier over 4 frames (frame 0..1 primes, frames 2..3 interpolate -> >= 6 presents total!)
+        assert(g_present_calls.load() >= pres_before + 6);
+
+        srv_stop.store(true);
+        srv.join();
+        close(lfd);
+        unlink(sock_path.c_str());
+        unsetenv("ALLY_FG_SOCKET");
+    }
+
     fnDestroySC(dev_sc, sc1, nullptr);
     fnDestroySC(dev_sc, sc2, nullptr);
     fnDestroySC(dev_sc, sc3, nullptr);
@@ -1148,6 +1416,6 @@ int main(int argc, char** argv) {
 
     dlclose(dl);
     unlink(cfg_path.c_str());
-    std::printf("PASS: all 21 Vulkan layer spec, WSI, Gamescope-SR (720p+540p+1440p+non-bypass), present-fence OUT_OF_DATE, per-surface SR, locale-config & coexistence tests succeeded!\n");
+    std::printf("PASS: all 26 Vulkan layer spec, WSI, Gamescope-SR (720p+540p+1440p+snap+16:10+non-bypass), multi-swapchain, IPC v5 NAK/ACK, Paced Presenter, config specificity & coexistence tests succeeded!\n");
     return 0;
 }

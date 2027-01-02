@@ -17,7 +17,7 @@ static constexpr uint32_t MODEL_XDNA_OMNI       = 3u; // Fused single-pass 720p-
 static constexpr uint32_t MODEL_XDNA_OMNI_2X    = 4u; // Fused single-pass 540p->1080p SR + 240x135 16-ch VFI!
 static constexpr uint32_t MODEL_XDNA_OMNI_1440P = 5u; // Fused single-pass 720p->1440p SR + 320x180 16-ch VFI!
 
-// XDNA-VFI v1 geometry (native 16:9, 4 RGBA16F output planes)
+// XDNA-VFI v2 geometry (native 16:9, 4 RGBA16F output planes)
 static constexpr uint32_t XV_ENC_W   = 512u;
 static constexpr uint32_t XV_ENC_H   = 288u;
 static constexpr uint32_t XV_OUT_W   = 256u;
@@ -25,7 +25,7 @@ static constexpr uint32_t XV_OUT_H   = 144u;
 static constexpr uint32_t XV_OUT_HW  = XV_OUT_W * XV_OUT_H; // 36,864
 static constexpr uint32_t XV_PLANES  = 4u;                  // flowA, flowB, c_logits, aux(acc_x,acc_y,ui_prob,conf)
 
-// XDNA-Omni v1/v2 flow head geometry (native 16:9 320x180, 1.25x sharper than XDNA-VFI v1!)
+// XDNA-Omni Quality v3 / 1440p flow head geometry (native 16:9 320x180, 1.25x sharper than XDNA-VFI v2)
 static constexpr uint32_t OMNI_OUT_W   = 320u;
 static constexpr uint32_t OMNI_OUT_H   = 180u;
 static constexpr uint32_t OMNI_OUT_HW  = OMNI_OUT_W * OMNI_OUT_H; // 57,600
@@ -121,9 +121,9 @@ struct ShmSlot {
     uint32_t scene_cut;
     uint32_t is_static;
     uint32_t status;       // 0 = OK, non-zero = error
-    uint32_t out_model_id; // MODEL_XDNA_VFI or MODEL_XDNA_OMNI
-    uint32_t out_w;        // 256 (XDNA-VFI) or 320 (XDNA-Omni)
-    uint32_t out_h;        // 144 (XDNA-VFI) or 180 (XDNA-Omni)
+    uint32_t out_model_id; // MODEL_XDNA_VFI, MODEL_XDNA_OMNI, MODEL_XDNA_OMNI_2X, or MODEL_XDNA_OMNI_1440P
+    uint32_t out_w;        // 256 (VFI), 320 (Omni Quality/1440p), or 240 (Omni Performance)
+    uint32_t out_h;        // 144 (VFI), 180 (Omni Quality/1440p), or 135 (Omni Performance)
     uint32_t out_planes;   // 4 (flowA, flowB, c_logits, aux)
     float    mean_diff;
     float    npu_ms;
@@ -138,12 +138,12 @@ struct ShmSlot {
 };
 
 struct SrShmSlot {
-    // Request (written by Vulkan layer before OP_SR_PROCESS)
+    // Request (written by Vulkan layer before OP_SR_PROCESS / OP_SR_FG_PROCESS)
     uint64_t seq;
     uint64_t gen;
-    uint32_t flags;   // FLAG_INPUT_BGRA
-    uint32_t in_w;    // 1280
-    uint32_t in_h;    // 720
+    uint32_t flags;   // FLAG_INPUT_BGRA | FLAG_SR_TARGET_1440P
+    uint32_t in_w;    // 1280 (720p Quality / 1440p) or 960 (540p Performance)
+    uint32_t in_h;    // 720 (720p Quality / 1440p) or 540 (540p Performance)
     uint32_t _pad0;
     uint8_t  in_pixels[SR_IN_BYTES];
 
@@ -152,8 +152,8 @@ struct SrShmSlot {
     uint32_t ready;     // 1 = out_res_i8 valid, 0 = fallback to Catmull-Rom
     uint32_t scene_cut;
     uint32_t status;    // 0 = OK, 1 = no SR model / unavailable, 2 = error
-    uint32_t out_w;     // 640
-    uint32_t out_h;     // 360
+    uint32_t out_w;     // 640 (720p->1080p / 1440p) or 480 (540p->1080p)
+    uint32_t out_h;     // 360 (720p->1080p / 1440p) or 270 (540p->1080p)
     float    npu_ms;
     float    cpu_glue_ms;
     uint32_t _pad1;
@@ -167,8 +167,8 @@ struct ShmRegion {
     uint32_t version;
     uint32_t num_slots;
     uint32_t client_pid;
-    uint32_t has_sr_model; // Bitmask (CAP_SR_TSR | CAP_SR_OMNI), set by daemon on handshake before 'K' ack
-    uint32_t loaded_models;// Bitmask (LOADED_VFI | LOADED_TSR | LOADED_OMNI), updated by daemon on load/unload
+    uint32_t has_sr_model; // Bitmask (CAP_SR_TSR | CAP_SR_OMNI | CAP_SR_OMNI_2X | CAP_SR_OMNI_1440P), set on handshake before 'K' ack
+    uint32_t loaded_models;// Bitmask (LOADED_VFI | LOADED_TSR | LOADED_OMNI | LOADED_NO_CONCURRENT_SR_VFI | LOADED_OMNI_2X | LOADED_OMNI_1440P)
     char     app_name[128];
     ShmSlot   slots[SHM_SLOTS];
     SrShmSlot sr_slots[SHM_SLOTS];

@@ -7,6 +7,7 @@
 
 #include "../common/config.hpp"
 #include "../common/ipc.hpp"
+#include "downscale_box_spv.hpp"
 #include "dualpyr_4tap_spv.hpp"
 #include "sr_upscale_spv.hpp"
 
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
@@ -61,6 +63,7 @@ bool is_blocked_helper_exe(const std::string& lower_name) {
         "crashhandler.exe", "crashreport.exe", "unitycrashhandler64.exe", "unitycrashhandler32.exe",
         "unrealcefsubprocess.exe", "epicwebhelper.exe", "eadesktop.exe", "eabackgroundservice.exe",
         "ubisoftconnect.exe", "upc.exe", "battle.net.exe", "launcher.exe", "socialclubhelper.exe",
+        "gameoverlayui", "cmd.exe", "winecfg.exe", "regedit.exe", "vulkandriverquery", "steamservice.exe",
     };
     for (const char* b : kBlocked) {
         if (lower_name == b) return true;
@@ -89,6 +92,13 @@ std::string extract_exe_from_token(const std::string& raw) {
         exe_pos = lower.find(".exe", exe_pos + 4);
     }
     return {};
+}
+
+bool is_env_set_nonfalse(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return false;
+    std::string l = allyfg::lower_str(v);
+    return l != "0" && l != "false" && l != "no" && l != "off";
 }
 
 ProcessIdentity identify_process() {
@@ -163,13 +173,14 @@ ProcessIdentity identify_process() {
     }
     id.match_keys.push_back(id.display_name);
 
-    // Hard opt-outs: explicit disable or active LSFG-VK env
-    if (const char* dis = std::getenv("DISABLE_ALLY_FG"); dis && std::string(dis) == "1") {
+    // Hard opt-outs: explicit disable or active LSFG-VK env (including ENABLE_LSFG=1 / LSFG_DLL_PATH)
+    if (is_env_set_nonfalse("DISABLE_ALLY_FG")) {
         id.should_hook = false;
         return id;
     }
-    if (std::getenv("LSFGVK_ENV") != nullptr || std::getenv("LSFGVK_PROFILE") != nullptr
-        || std::getenv("LSFG_PROCESS") != nullptr) {
+    if (is_env_set_nonfalse("ENABLE_LSFG") || is_env_set_nonfalse("LSFG_DLL_PATH")
+        || is_env_set_nonfalse("LSFGVK_ENV") || is_env_set_nonfalse("LSFGVK_PROFILE")
+        || is_env_set_nonfalse("LSFG_PROCESS")) {
         id.should_hook = false;
         return id;
     }
@@ -212,6 +223,15 @@ bool is_srgb_format(VkFormat fmt) {
         || fmt == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
 }
 
+VkFormat srgb_to_unorm_format(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_B8G8R8A8_SRGB:        return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB:        return VK_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        default:                             return VK_FORMAT_UNDEFINED;
+    }
+}
+
 bool is_wide_or_hdr_format(VkFormat fmt) {
     return fmt == VK_FORMAT_R16G16B16A16_SFLOAT
         || fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32
@@ -251,7 +271,7 @@ public:
 
         // Allocate, seal, mmap, and initialize header BEFORE connect() so we never stall the
         // daemon's 300ms handshake timeout while faulting/creating the memfd. Linux memfd pages
-        // are already zero-filled by the kernel (no 24.7 MB memset needed).
+        // are already zero-filled by the kernel (no 34.4 MB memset needed).
         int mfd = memfd_create("ally-fg-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (mfd < 0) return false;
         if (ftruncate(mfd, static_cast<off_t>(sizeof(allyfg::ShmRegion))) != 0) {
@@ -349,11 +369,18 @@ public:
 
         char ack = 0;
         if (!recv_exact_timeout(sfd, &ack, 1, 500) || ack != 'K') {
+            if (ack == 'V' && !logged_ver_err_) {
+                logged_ver_err_ = true;
+                std::fprintf(stderr,
+                    "[ally-fg-vk] IPC v%u version/layout mismatch with ally-fg-npud (daemon needs restart after plugin upgrade)\n",
+                    allyfg::IPC_VERSION);
+            }
             close(sfd);
             munmap(ptr, sizeof(allyfg::ShmRegion));
             close(mfd);
             return false;
         }
+        logged_ver_err_ = false;
 
         sock_fd_ = sfd;
         shm_fd_ = mfd;
@@ -389,12 +416,15 @@ public:
         got_first_omni_ = false;
         got_first_omni_2x_ = false;
         got_first_omni_1440p_ = false;
-        if (shm_ && shm_ != MAP_FAILED) munmap(shm_, sizeof(allyfg::ShmRegion));
+        auto* old_shm = shm_;
         shm_ = nullptr;
-        if (shm_fd_ >= 0) close(shm_fd_);
+        const int old_shm_fd = shm_fd_;
         shm_fd_ = -1;
-        if (sock_fd_ >= 0) close(sock_fd_);
+        const int old_sock_fd = sock_fd_;
         sock_fd_ = -1;
+        if (old_shm && old_shm != MAP_FAILED) munmap(old_shm, sizeof(allyfg::ShmRegion));
+        if (old_shm_fd >= 0) close(old_shm_fd);
+        if (old_sock_fd >= 0) close(old_sock_fd);
     }
 
     allyfg::ShmRegion* shm() { return shm_; }
@@ -460,7 +490,8 @@ public:
                 if (req_is_2x) {
                     return !got_first_omni_2x_ || ((lm & allyfg::LOADED_OMNI_2X) == 0);
                 }
-                return !got_first_sr_ || ((lm & allyfg::LOADED_TSR) == 0);
+                return !got_first_sr_ || (has_omni_model() ? ((lm & allyfg::LOADED_OMNI) == 0)
+                                                           : ((lm & allyfg::LOADED_TSR) == 0));
             } else if (op == allyfg::OP_SR_FG_PROCESS) {
                 if (req_is_1440p && has_omni_1440p_model()) {
                     return !got_first_omni_1440p_ || ((lm & allyfg::LOADED_OMNI_1440P) == 0);
@@ -606,6 +637,7 @@ private:
     uint64_t connect_epoch_ = 0;
     bool has_tried_ = false;
     bool logged_conn_err_ = false;
+    bool logged_ver_err_ = false;
     Clock::time_point last_try_{};
 };
 
@@ -642,7 +674,7 @@ typedef VkResult (VKAPI_PTR *PFN_ally_vkCreateXlibSurfaceKHR)(
 
 bool is_gamescope_wsi_active() {
     const char* en = std::getenv("ENABLE_GAMESCOPE_WSI");
-    if (en && std::strcmp(en, "0") == 0) return false;
+    if (!en || std::strcmp(en, "1") != 0) return false;
     const char* gs_wl = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
     return gs_wl && gs_wl[0] != '\0';
 }
@@ -666,26 +698,46 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!ensure_connected_locked()) return true;
 
-        GeomRect rect{};
-        if (!get_geometry_locked(window, rect)) {
+        // Pipeline initial geometry, _WINE_ALLOW_FLIP, and window tree requests in a single X11 round-trip
+        XcbCookie c_geom = fn_get_geom_(conn_, window);
+        XcbCookie c_prop{};
+        const bool query_prop = (!is_hdr_colorspace && atom_wine_allow_flip_ != 0);
+        if (query_prop) {
+            c_prop = fn_get_prop_(conn_, 0, window, atom_wine_allow_flip_, 6u /*XCB_ATOM_CARDINAL*/, 0, 1);
+        }
+        XcbCookie c_tree = fn_query_tree_(conn_, window);
+
+        ReplyPtr<XcbGetGeometryReply> r_geom(fn_get_geom_reply_(conn_, c_geom, nullptr));
+        ReplyPtr<XcbGetPropertyReply> r_prop(query_prop ? fn_get_prop_reply_(conn_, c_prop, nullptr) : nullptr);
+        ReplyPtr<XcbQueryTreeReply>   r_tree(fn_query_tree_reply_(conn_, c_tree, nullptr));
+
+        if (!r_geom || !r_tree) {
             return false;
         }
+        GeomRect rect{r_geom->x, r_geom->y, r_geom->width, r_geom->height};
+        uint32_t parent = r_tree->parent;
+        uint32_t root   = r_tree->root;
 
         if (!is_hdr_colorspace) {
+            bool has_allow_flip = false;
             uint32_t allow_flip = 1;
-            if (get_cardinal_prop_locked(window, atom_wine_allow_flip_, allow_flip)) {
+            if (r_prop && r_prop->type == 6u && fn_get_prop_val_len_(r_prop.ptr) >= 4) {
+                std::memcpy(&allow_flip, fn_get_prop_val_(r_prop.ptr), sizeof(allow_flip));
+                has_allow_flip = true;
+            }
+            if (has_allow_flip) {
                 if (allow_flip == 0) return false;
-            } else {
-                uint32_t parent = 0, root = 0;
-                if (get_parent_locked(window, parent, root) && parent != 0 && parent != root) {
-                    GeomRect prect{};
-                    uint8_t map_state = 0, override_redirect = 0;
-                    if (get_geometry_locked(parent, prect) && prect.w == 1 && prect.h == 1
-                        && get_win_attrs_locked(parent, map_state, override_redirect)
-                        && override_redirect != 0
-                        && !has_property_locked(parent, 67u /*XCB_ATOM_WM_CLASS*/)) {
-                        return false;
-                    }
+            } else if (parent != 0 && parent != root) {
+                XcbCookie c_pg = fn_get_geom_(conn_, parent);
+                XcbCookie c_pa = fn_get_attrs_(conn_, parent);
+                XcbCookie c_pw = fn_get_prop_(conn_, 0, parent, 67u /*XCB_ATOM_WM_CLASS*/, 0u /*XCB_ATOM_ANY*/, 0, 0);
+                ReplyPtr<XcbGetGeometryReply> rp_g(fn_get_geom_reply_(conn_, c_pg, nullptr));
+                ReplyPtr<XcbGetWinAttrsReply> rp_a(fn_get_attrs_reply_(conn_, c_pa, nullptr));
+                ReplyPtr<XcbGetPropertyReply> rp_w(fn_get_prop_reply_(conn_, c_pw, nullptr));
+                if (rp_g && rp_g->width == 1 && rp_g->height == 1
+                    && rp_a && rp_a->override_redirect != 0
+                    && (!rp_w || rp_w->type == 0u)) {
+                    return false;
                 }
             }
         }
@@ -693,34 +745,48 @@ public:
         const char* fb_env = std::getenv("GAMESCOPE_WSI_FORCE_BYPASS");
         const bool force_bypass = (fb_env && fb_env[0] != '\0' && std::atoi(fb_env) != 0);
 
-        uint32_t toplevel = 0;
-        if (!get_toplevel_locked(window, toplevel)) {
-            return false;
+        uint32_t toplevel = window;
+        if (root != window && parent != root && parent != 0) {
+            if (!get_toplevel_locked(parent, toplevel)) {
+                return false;
+            }
         }
-        GeomRect tl_rect{};
-        if (!get_geometry_locked(toplevel, tl_rect)) {
-            return false;
+        GeomRect tl_rect = rect;
+        if (toplevel != window) {
+            if (!get_geometry_locked(toplevel, tl_rect)) {
+                return false;
+            }
         }
 
         if (force_bypass) return true;
 
-        // Check for any viewable non-override-redirect child > 1x1 obscuring window
-        {
-            std::vector<uint32_t> children;
-            if (!get_children_locked(window, children)) return false;
-            for (uint32_t child : children) {
-                uint8_t map_state = 0, override_redirect = 0;
-                if (get_win_attrs_locked(child, map_state, override_redirect)
-                    && map_state == 2u /*XCB_MAP_STATE_VIEWABLE*/ && !override_redirect) {
-                    GeomRect cr{};
-                    if (get_geometry_locked(child, cr)) {
-                        int32_t avail_w = std::max<int32_t>(static_cast<int32_t>(rect.w) - static_cast<int32_t>(cr.x), 0);
-                        int32_t avail_h = std::max<int32_t>(static_cast<int32_t>(rect.h) - static_cast<int32_t>(cr.y), 0);
-                        uint32_t cw = std::min<uint32_t>(cr.w, static_cast<uint32_t>(avail_w));
-                        uint32_t ch = std::min<uint32_t>(cr.h, static_cast<uint32_t>(avail_h));
-                        if (cw > 1u || ch > 1u) return false;
+        // Check for any viewable non-override-redirect child > 1x1 overlapping window [0..rect.w, 0..rect.h]
+        if (r_tree->children_len > 0) {
+            const uint32_t* ch = fn_query_tree_children_(r_tree.ptr);
+            const size_t nch = ch ? static_cast<size_t>(r_tree->children_len) : 0u;
+            if (nch > 0) {
+                std::vector<XcbCookie> ca(nch), cg(nch);
+                for (size_t i = 0; i < nch; ++i) {
+                    ca[i] = fn_get_attrs_(conn_, ch[i]);
+                    cg[i] = fn_get_geom_(conn_, ch[i]);
+                }
+                bool obscured = false;
+                for (size_t i = 0; i < nch; ++i) {
+                    ReplyPtr<XcbGetWinAttrsReply> ra(fn_get_attrs_reply_(conn_, ca[i], nullptr));
+                    ReplyPtr<XcbGetGeometryReply> rg(fn_get_geom_reply_(conn_, cg[i], nullptr));
+                    if (!obscured && ra && rg && ra->map_state == 2u /*XCB_MAP_STATE_VIEWABLE*/ && !ra->override_redirect) {
+                        int32_t x0 = std::max<int32_t>(0, rg->x);
+                        int32_t y0 = std::max<int32_t>(0, rg->y);
+                        int32_t x1 = std::min<int32_t>(rect.w, static_cast<int32_t>(rg->x) + static_cast<int32_t>(rg->width));
+                        int32_t y1 = std::min<int32_t>(rect.h, static_cast<int32_t>(rg->y) + static_cast<int32_t>(rg->height));
+                        int32_t cw = std::max<int32_t>(0, x1 - x0);
+                        int32_t ch_h = std::max<int32_t>(0, y1 - y0);
+                        if (cw > 0 && ch_h > 0 && (cw > 1 || ch_h > 1)) {
+                            obscured = true;
+                        }
                     }
                 }
+                if (obscured) return false;
             }
         }
 
@@ -734,10 +800,11 @@ public:
             }
         }
 
-        // Check if another active Vulkan X11 surface in this process shares the same toplevel
+        // Check if another active Vulkan X11 surface in this process targets this same window or shares the same toplevel
         if (!is_hdr_colorspace) {
             for (uint32_t ox : other_xids) {
-                if (ox == 0 || ox == window) continue;
+                if (ox == 0) continue;
+                if (ox == window) return false;
                 uint32_t cur = ox;
                 for (int hop = 0; hop < 32 && cur != 0; ++hop) {
                     if (cur == toplevel) return false;
@@ -992,7 +1059,7 @@ struct InstanceData {
         if (out_others) {
             out_others->clear();
             for (const auto& kv : x11_surfaces) {
-                if (kv.first != surf && kv.second != 0 && kv.second != win) {
+                if (kv.first != surf && kv.second != 0) {
                     out_others->push_back(kv.second);
                 }
             }
@@ -1015,6 +1082,9 @@ struct DeviceData {
     PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
     PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
+    PFN_vkQueueSubmit2 QueueSubmit2 = nullptr;
+    PFN_vkQueueSubmit2KHR QueueSubmit2KHR = nullptr;
+    PFN_vkQueueBindSparse QueueBindSparse = nullptr;
     PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
     PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
@@ -1074,10 +1144,46 @@ struct DeviceData {
 
     VkPhysicalDeviceMemoryProperties memProps{};
     std::vector<VkQueueFlags> queue_family_flags;
+
+    // Per-queue external synchronization mutexes (Vulkan spec requires external sync for
+    // vkQueuePresentKHR / vkQueueSubmit / vkQueueSubmit2 / vkQueueBindSparse / vkQueueWaitIdle
+    // when the paced presenter thread submits presents asynchronously on the same VkQueue).
+    std::mutex queue_mu_map_mu;
+    std::unordered_map<VkQueue, std::shared_ptr<std::mutex>> queue_mus;
+
+    std::shared_ptr<std::mutex> get_queue_mutex(VkQueue q) {
+        std::lock_guard<std::mutex> lk(queue_mu_map_mu);
+        auto& m = queue_mus[q];
+        if (!m) m = std::make_shared<std::mutex>();
+        return m;
+    }
+
+    VkResult locked_queue_submit(VkQueue q, uint32_t count, const VkSubmitInfo* subs, VkFence fence) {
+        if (!QueueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+        auto qm = get_queue_mutex(q);
+        std::lock_guard<std::mutex> lk(*qm);
+        return QueueSubmit(q, count, subs, fence);
+    }
+
+    VkResult locked_queue_present(VkQueue q, const VkPresentInfoKHR* pi) {
+        if (!QueuePresentKHR) return VK_ERROR_INITIALIZATION_FAILED;
+        auto qm = get_queue_mutex(q);
+        std::lock_guard<std::mutex> lk(*qm);
+        return QueuePresentKHR(q, pi);
+    }
+
+    VkResult locked_queue_wait_idle(VkQueue q) {
+        if (!QueueWaitIdle) return VK_SUCCESS;
+        auto qm = get_queue_mutex(q);
+        std::lock_guard<std::mutex> lk(*qm);
+        return QueueWaitIdle(q);
+    }
+
     std::mutex sr_disabled_mu;
     std::unordered_set<VkSurfaceKHR> sr_disabled_surfaces;
     struct NonBypassTracker {
         uint32_t subopt_count = 0;
+        uint32_t cooldown_strikes = 0;
         Clock::time_point last_subopt{};
         Clock::time_point cooldown_until{};
     };
@@ -1104,19 +1210,31 @@ struct DeviceData {
 
     // Track AcquireNextImage VK_SUBOPTIMAL_KHR bursts on Gamescope X11 virtual SR swapchains.
     // On a brief race (1-2 retries), allows immediate recreate back to flip:true; if persistent
-    // (>=3 within 2s), sets a 2s cooldown so CreateSwapchainKHR stays cleanly at uncropped LR.
+    // (>=3 within 2s), sets an exponentially backed-off cooldown (2s, 4s, 8s, 16s, 32s, 60s)
+    // so CreateSwapchainKHR stays cleanly at uncropped LR instead of thrashing every 2s.
     void note_sr_nonbypass_suboptimal(VkSurfaceKHR surf) {
         if (surf == VK_NULL_HANDLE) return;
         auto now = Clock::now();
         std::lock_guard<std::mutex> lk(sr_disabled_mu);
         auto& tr = sr_nonbypass_track[surf];
+        // Reset backoff tier only after >30s of healthy operation AFTER the previous cooldown ended
+        // (measuring against last_subopt alone would reset right after a 32s/60s cooldown!)
+        const auto quiet_since = (tr.cooldown_until > tr.last_subopt) ? tr.cooldown_until : tr.last_subopt;
+        if (quiet_since.time_since_epoch().count() != 0
+            && now > quiet_since
+            && std::chrono::duration_cast<std::chrono::seconds>(now - quiet_since).count() > 30) {
+            tr.cooldown_strikes = 0;
+        }
         if (tr.subopt_count > 0 && std::chrono::duration_cast<std::chrono::milliseconds>(now - tr.last_subopt).count() > 2000) {
             tr.subopt_count = 0;
         }
         tr.subopt_count++;
         tr.last_subopt = now;
         if (tr.subopt_count >= 3u) {
-            tr.cooldown_until = now + std::chrono::milliseconds(2000);
+            const uint32_t shift = std::min<uint32_t>(tr.cooldown_strikes, 4u);
+            const int64_t ms = (tr.cooldown_strikes >= 5u) ? 60000LL : (2000LL << shift);
+            tr.cooldown_until = now + std::chrono::milliseconds(ms);
+            if (tr.cooldown_strikes < 10u) tr.cooldown_strikes++;
             tr.subopt_count = 0;
         }
     }
@@ -1133,6 +1251,7 @@ struct DeviceData {
     std::mutex fanout_mu;
     static constexpr size_t FANOUT_SEM_RING = 32;
     std::array<VkSemaphore, FANOUT_SEM_RING> fanout_sems{};
+    std::vector<VkSemaphore> retired_fanout_sems;
     size_t fanout_cursor = 0;
 
     bool alloc_fanout_sems(uint32_t count, std::vector<VkSemaphore>& out, std::vector<size_t>& out_slots) {
@@ -1159,11 +1278,13 @@ struct DeviceData {
         return true;
     }
 
+    // Retire (do NOT immediately destroy) a fanout semaphore that may have been handed to downstream
+    // vkQueuePresentKHR (VUID-vkDestroySemaphore-semaphore-05149); destroyed in destroy_fanout_sems().
     void recreate_fanout_sem(size_t slot) {
-        if (slot >= FANOUT_SEM_RING || !DestroySemaphore || !CreateSemaphore) return;
+        if (slot >= FANOUT_SEM_RING || !CreateSemaphore) return;
         std::lock_guard<std::mutex> lk(fanout_mu);
         if (fanout_sems[slot] != VK_NULL_HANDLE) {
-            DestroySemaphore(device, fanout_sems[slot], nullptr);
+            retired_fanout_sems.push_back(fanout_sems[slot]);
             fanout_sems[slot] = VK_NULL_HANDLE;
         }
         VkSemaphoreCreateInfo sci{};
@@ -1177,6 +1298,10 @@ struct DeviceData {
             if (s && DestroySemaphore) DestroySemaphore(device, s, nullptr);
             s = VK_NULL_HANDLE;
         }
+        for (auto& s : retired_fanout_sems) {
+            if (s && DestroySemaphore) DestroySemaphore(device, s, nullptr);
+        }
+        retired_fanout_sems.clear();
     }
 
     bool has_graphics_compute_queue() const {
@@ -1210,6 +1335,7 @@ struct GpuImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    VkImageView unorm_view = VK_NULL_HANDLE; // Optional *_UNORM alias view for perceptual sRGB sampling
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0;
 
@@ -1217,7 +1343,8 @@ struct GpuImage {
                 VkImageCreateFlags flags = 0, const void* pNext = nullptr,
                 VkImageUsageFlags view_usage_override = 0,
                 VkSharingMode sharing_mode = VK_SHARING_MODE_EXCLUSIVE,
-                uint32_t qf_count = 0, const uint32_t* qf_indices = nullptr) {
+                uint32_t qf_count = 0, const uint32_t* qf_indices = nullptr,
+                VkFormat extra_unorm_fmt = VK_FORMAT_UNDEFINED) {
         width = w; height = h; format = fmt;
         VkImageCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1266,15 +1393,32 @@ struct GpuImage {
             vci.format = fmt;
             vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             if (d.CreateImageView(d.device, &vci, nullptr, &view) != VK_SUCCESS) { destroy(d); return false; }
+
+            if (extra_unorm_fmt != VK_FORMAT_UNDEFINED && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u) {
+                VkImageViewUsageCreateInfo uvuci{};
+                uvuci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+                uvuci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+                VkImageViewCreateInfo uvci{};
+                uvci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                uvci.pNext = &uvuci;
+                uvci.image = image;
+                uvci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                uvci.format = extra_unorm_fmt;
+                uvci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                if (d.CreateImageView(d.device, &uvci, nullptr, &unorm_view) != VK_SUCCESS) {
+                    unorm_view = VK_NULL_HANDLE; // non-fatal: shader bit6 fallback handles linear sRGB
+                }
+            }
         }
         return true;
     }
 
     void destroy(DeviceData& d) {
+        if (unorm_view) d.DestroyImageView(d.device, unorm_view, nullptr);
         if (view) d.DestroyImageView(d.device, view, nullptr);
         if (image) d.DestroyImage(d.device, image, nullptr);
         if (mem) d.FreeMemory(d.device, mem, nullptr);
-        view = VK_NULL_HANDLE; image = VK_NULL_HANDLE; mem = VK_NULL_HANDLE;
+        unorm_view = VK_NULL_HANDLE; view = VK_NULL_HANDLE; image = VK_NULL_HANDLE; mem = VK_NULL_HANDLE;
     }
 };
 
@@ -1284,7 +1428,8 @@ struct HostBuffer {
     void* mapped = nullptr;
     VkDeviceSize size = 0;
 
-    bool create(DeviceData& d, VkDeviceSize sz, VkBufferUsageFlags usage, bool prefer_cached) {
+    bool create(DeviceData& d, VkDeviceSize sz, VkBufferUsageFlags usage, bool prefer_cached,
+                bool prefer_device_local = false) {
         size = sz;
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1296,7 +1441,11 @@ struct HostBuffer {
         VkMemoryRequirements mr{};
         d.GetBufferMemoryRequirements(d.device, buf, &mr);
         uint32_t mt = UINT32_MAX;
-        if (prefer_cached) {
+        if (prefer_device_local) {
+            mt = d.find_mem_type(mr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+        if (mt == UINT32_MAX && prefer_cached) {
             mt = d.find_mem_type(mr.memoryTypeBits,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         }
@@ -1339,6 +1488,19 @@ VkImageMemoryBarrier mk_barrier(VkImage img, VkAccessFlags srcA, VkAccessFlags d
     return b;
 }
 
+VkBufferMemoryBarrier mk_buf_readback_barrier(VkBuffer buf, VkDeviceSize sz) {
+    VkBufferMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.buffer = buf;
+    b.offset = 0;
+    b.size = sz;
+    return b;
+}
+
 struct PushConstants {
     float res_x;
     float res_y;
@@ -1355,8 +1517,23 @@ struct SrPushConstants {
     uint32_t flags;
 };
 
+struct DownBoxPushConstants {
+    float src_x;
+    float src_y;
+    float dst_x;
+    float dst_y;
+    uint32_t flags;
+};
+
 VkExtent2D compute_upscale_target(VkExtent2D lr, allyfg::UpscaleTargetCfg tcfg, VkExtent2D max_ext) {
-    const uint32_t target_h = (tcfg == allyfg::UpscaleTargetCfg::P1440) ? 1440u : 1080u;
+    uint32_t target_h = (tcfg == allyfg::UpscaleTargetCfg::P1440) ? 1440u : 1080u;
+    // Support 16:10 panels (e.g. 1920x1200) when Auto target sees a 16:10 cap and 16:10 LR input
+    if (tcfg == allyfg::UpscaleTargetCfg::Auto
+        && max_ext.height == 1200u && max_ext.width >= 1920u
+        && std::llabs(static_cast<long long>(lr.width) * 10LL - static_cast<long long>(lr.height) * 16LL)
+           <= static_cast<long long>(lr.height)) {
+        target_h = 1200u;
+    }
     if (lr.width < 320u || lr.height < 240u || lr.height >= target_h) {
         return lr;
     }
@@ -1372,6 +1549,15 @@ VkExtent2D compute_upscale_target(VkExtent2D lr, allyfg::UpscaleTargetCfg tcfg, 
     uint32_t target_hh = static_cast<uint32_t>(static_cast<double>(lr.height) * scale + 0.5);
     target_w = (target_w + 1u) & ~1u;
     target_hh = (target_hh + 1u) & ~1u;
+    // Snap near-16:9 PC resolutions (1366x768, 1360x768, 854x480) cleanly to exact 1920x1080 / 2560x1440
+    // so NPU SR activates without falling back to spatial scaling over a 2-8px rounding difference!
+    if (target_hh == 1080u && std::abs(static_cast<int>(target_w) - 1920) <= 10
+        && (max_ext.width == 0 || max_ext.width >= 1920u)) {
+        target_w = 1920u;
+    } else if (target_hh == 1440u && std::abs(static_cast<int>(target_w) - 2560) <= 16
+        && (max_ext.width == 0 || max_ext.width >= 2560u)) {
+        target_w = 2560u;
+    }
     if (max_ext.width > 0 && target_w > max_ext.width) target_w = max_ext.width & ~1u;
     if (max_ext.height > 0 && target_hh > max_ext.height) target_hh = max_ext.height & ~1u;
     if (target_w <= lr.width || target_hh <= lr.height) return lr;
@@ -1407,14 +1593,39 @@ struct PresentPNextPatcher {
         VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR
     };
 
-    const void* build(const void* orig_pnext, bool force_fifo, bool strip_regions) {
-        if (!orig_pnext || (!force_fifo && !strip_regions)) return orig_pnext;
+    const void* build(const void* orig_pnext, bool force_fifo, bool strip_regions, bool inject_fifo = false) {
+        if (!orig_pnext) {
+            if (force_fifo && inject_fifo) {
+                mode_copy = {};
+                mode_copy.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+                mode_copy.pNext = nullptr;
+                mode_copy.swapchainCount = 1;
+                mode_copy.pPresentModes = fifo_modes;
+                return &mode_copy;
+            }
+            return nullptr;
+        }
+        if (!force_fifo && !strip_regions) return orig_pnext;
+        bool has_mode = false;
         bool need_patch = false;
         for (auto* p = reinterpret_cast<const VkBaseInStructure*>(orig_pnext); p; p = p->pNext) {
-            if (force_fifo && p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) need_patch = true;
+            if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+                has_mode = true;
+                if (force_fifo) need_patch = true;
+            }
             if (strip_regions && p->sType == VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR) need_patch = true;
         }
-        if (!need_patch) return orig_pnext;
+        if (!need_patch) {
+            if (force_fifo && inject_fifo && !has_mode) {
+                mode_copy = {};
+                mode_copy.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+                mode_copy.pNext = orig_pnext;
+                mode_copy.swapchainCount = 1;
+                mode_copy.pPresentModes = fifo_modes;
+                return &mode_copy;
+            }
+            return orig_pnext;
+        }
 
         // Rebuild prefix cleanly without ever mutating caller-owned structs.
         // If an unknown extension struct precedes the target, bail and return orig_pnext safely.
@@ -1466,12 +1677,25 @@ struct PresentPNextPatcher {
                 return orig_pnext;
             }
         }
-        if (chain.empty()) return tail;
-        for (size_t i = 0; i + 1 < chain.size(); ++i) {
-            chain[i]->pNext = chain[i + 1];
+        const void* res_head = nullptr;
+        if (chain.empty()) {
+            res_head = tail;
+        } else {
+            for (size_t i = 0; i + 1 < chain.size(); ++i) {
+                chain[i]->pNext = chain[i + 1];
+            }
+            chain.back()->pNext = const_cast<VkBaseOutStructure*>(reinterpret_cast<const VkBaseOutStructure*>(tail));
+            res_head = chain.front();
         }
-        chain.back()->pNext = const_cast<VkBaseOutStructure*>(reinterpret_cast<const VkBaseOutStructure*>(tail));
-        return chain.front();
+        if (force_fifo && inject_fifo && !used_mode) {
+            mode_copy = {};
+            mode_copy.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+            mode_copy.pNext = res_head;
+            mode_copy.swapchainCount = 1;
+            mode_copy.pPresentModes = fifo_modes;
+            return &mode_copy;
+        }
+        return res_head;
     }
 };
 
@@ -1485,6 +1709,84 @@ bool has_present_fence_pnext(const void* pnext) {
         }
     }
     return false;
+}
+
+bool has_dynamic_present_mode_pnext(const void* pnext) {
+    for (auto* p = reinterpret_cast<const VkBaseInStructure*>(pnext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct PacedPresentItem {
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t img_idx = 0;
+    VkSemaphore wait_sem = VK_NULL_HANDLE;
+    size_t psem_slot = SIZE_MAX;
+    VkSemaphore wait_sem2 = VK_NULL_HANDLE;
+    size_t psem_slot2 = SIZE_MAX;
+    bool is_real = false;
+    Clock::time_point target_tp{};
+    // Deep-copied pNext values (zero pointers into caller stack!)
+    bool has_fence = false;
+    VkFence fence = VK_NULL_HANDLE;
+    bool has_mode = false;
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+    bool has_id = false;
+    uint64_t present_id = 0;
+    bool has_dg = false;
+    uint32_t dg_mask = 0;
+    VkDeviceGroupPresentModeFlagBitsKHR dg_mode = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+};
+
+// Deep-copies supported VkPresentInfoKHR pNext structs (for idx=0) into PacedPresentItem.
+// Returns false if an unknown extension struct is present so caller falls back to synchronous present.
+bool deep_copy_present_pnext(const void* orig_pnext, bool force_fifo, bool inject_fifo, bool strip_regions,
+                             PacedPresentItem& item) {
+    for (auto* p = reinterpret_cast<const VkBaseInStructure*>(orig_pnext); p; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR) {
+            if (strip_regions) continue;
+            return false; // regions contain deep arrays; keep sync when not stripping
+        } else if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+            if (item.has_fence) return false;
+            const auto* src = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(p);
+            if (src->swapchainCount > 0 && src->pFences && src->pFences[0] != VK_NULL_HANDLE) {
+                item.has_fence = true;
+                item.fence = src->pFences[0];
+            }
+        } else if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+            if (item.has_mode) return false;
+            const auto* src = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(p);
+            if (src->swapchainCount > 0 && src->pPresentModes) {
+                item.has_mode = true;
+                item.mode = force_fifo ? VK_PRESENT_MODE_FIFO_KHR : src->pPresentModes[0];
+            }
+        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            if (item.has_id) return false;
+            const auto* src = reinterpret_cast<const VkPresentIdKHR*>(p);
+            if (src->swapchainCount > 0 && src->pPresentIds) {
+                item.has_id = true;
+                item.present_id = src->pPresentIds[0];
+            }
+        } else if (p->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR) {
+            if (item.has_dg) return false;
+            const auto* src = reinterpret_cast<const VkDeviceGroupPresentInfoKHR*>(p);
+            if (src->swapchainCount > 0 && src->pDeviceMasks) {
+                item.has_dg = true;
+                item.dg_mask = src->pDeviceMasks[0];
+                item.dg_mode = src->mode;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (force_fifo && inject_fifo && !item.has_mode) {
+        item.has_mode = true;
+        item.mode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+    return true;
 }
 
 struct SwapchainState {
@@ -1507,12 +1809,16 @@ struct SwapchainState {
     bool sc_hdr_colorspace = false;
     uint32_t x11_window = 0;
     std::atomic<bool> force_recreate_nonbypass{false};
+    mutable std::mutex bypass_probe_mu;
     mutable Clock::time_point last_bypass_probe{};
-    mutable bool cached_can_bypass = true;
+    mutable std::atomic<bool> cached_can_bypass{true};
     mutable uint32_t bypass_early_frames = 0;
     bool sc_fg_ready = false;
     bool fg_create_failed = false;
     bool fifo_mode_allowed = true;
+    bool sc_forced_fifo = false;
+    VkPresentModeKHR orig_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    bool game_used_dynamic_present_mode = false;
     bool usable = false;
     bool fg_usable = false;
     std::atomic<bool> retired{false};
@@ -1530,13 +1836,23 @@ struct SwapchainState {
     uint32_t sr_queue_family = UINT32_MAX;
     uint32_t fg_queue_family = UINT32_MAX;
 
+    // Shared 4x4 box-filter + perceptual/scRGB tonemap compute pipeline (used for both SR and FG captures)
+    VkSampler downbox_sampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout downbox_desc_layout = VK_NULL_HANDLE;
+    VkPipelineLayout downbox_pipe_layout = VK_NULL_HANDLE;
+    VkShaderModule downbox_shader_mod = VK_NULL_HANDLE;
+    VkPipeline downbox_pipeline = VK_NULL_HANDLE;
+
     // Virtual-swapchain SR compute resources (lightweight: allocated even when FG is OFF)
     GpuImage sr_out_img;
     std::array<GpuImage, 2> sr_cap_imgs;
     std::array<GpuImage, 3> sr_lr_ring;
     std::array<HostBuffer, 2> sr_in_stages;
-    HostBuffer sr_res_buf;
+    std::array<HostBuffer, 2> sr_res_bufs;
+    std::array<uint32_t, 2> sr_res_last_img{UINT32_MAX, UINT32_MAX};
     VkDeviceSize sr_res_buf_sz = 0;
+    bool sr_lr_has_unorm = false;
+    bool sr_ring_has_unorm = false;
     bool sr_npu_cap_ready = false;
     bool sr_is_2x = false;
     bool sr_is_1440p = false;
@@ -1546,14 +1862,17 @@ struct SwapchainState {
     uint64_t sr_frame_seq = 0;
     uint32_t sr_last_img_idx = UINT32_MAX;
     bool sr_using_npu = false;
+    bool sr_using_omni = false;
     bool sr_was_async = false;
     bool prev_want_npu_sr = false;
     float est_sr_npu_ms = 0.0f;
     VkSampler sr_sampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout sr_desc_layout = VK_NULL_HANDLE;
     VkDescriptorPool sr_desc_pool = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> sr_desc_sets;
-    std::array<VkDescriptorSet, 3> sr_ring_desc_sets{};
+    std::array<std::vector<VkDescriptorSet>, 2> sr_desc_sets;
+    std::array<std::array<VkDescriptorSet, 3>, 2> sr_ring_desc_sets{};
+    VkDescriptorPool sr_cap_box_pool = VK_NULL_HANDLE;
+    std::vector<std::array<VkDescriptorSet, 2>> sr_cap_box_sets; // [image_idx][cap_cur]
     VkPipelineLayout sr_pipe_layout = VK_NULL_HANDLE;
     VkShaderModule sr_shader_mod = VK_NULL_HANDLE;
     VkPipeline sr_pipeline = VK_NULL_HANDLE;
@@ -1564,27 +1883,33 @@ struct SwapchainState {
     std::vector<VkCommandBuffer> sr_cmd_bufs;
     std::vector<VkFence> sr_fences;
     std::vector<bool> sr_fence_submitted;
-    static constexpr size_t PSEM_RING = 32;
+    static constexpr size_t PSEM_RING = 48;
     std::array<VkSemaphore, PSEM_RING> sr_sem_present{};
     size_t sr_psem_cursor = 0;
 
-    // 3-frame ring for full-res & downscaled frames (XDNA-VFI 512x288)
+    // 3-frame ring for full-res & downscaled frames (XDNA-VFI 512x288, perceptual RGBA8 UNORM)
     std::array<GpuImage, 3> src_imgs;
     std::array<GpuImage, 3> down_imgs_xv; // 512x288
     GpuImage out_img;
-    // XDNA-VFI v1 flow/aux textures (256x144, 4 planes)
+    // XDNA-VFI v2 flow/aux textures (256x144, 4 planes)
     GpuImage flow_a_xv, flow_b_xv, c_logits_xv, aux_xv;
-    // XDNA-Omni v1/v2 fused SR+FG flow/aux textures (320x180, 4 planes)
+    // XDNA-Omni Quality v3 / 1440p fused SR+FG flow/aux textures (320x180, 4 planes)
     GpuImage flow_a_omni, flow_b_omni, c_logits_omni, aux_omni;
-    // XDNA-Omni-2x fused 540p SR+FG flow/aux textures (240x135, 4 planes)
+    // XDNA-Omni Performance fused 540p SR+FG flow/aux textures (240x135, 4 planes)
     GpuImage flow_a_omni2x, flow_b_omni2x, c_logits_omni2x, aux_omni2x;
     std::array<HostBuffer, 2> down_stages;
     HostBuffer flow_stage;
 
-    // Direct SR -> src_imgs[dst_ring] descriptors (eliminates 33.2 MB/frame 1080p RGBA16F blit!)
+    // Direct SR -> src_imgs[dst_ring] descriptors [rb 0..1][lr_slot 0..2][dst_ring 0..2]
     VkDescriptorPool sr_to_src_desc_pool = VK_NULL_HANDLE;
-    std::array<std::array<VkDescriptorSet, 3>, 2> sr_to_src_desc_sets{};
+    std::array<std::array<std::array<VkDescriptorSet, 3>, 3>, 2> sr_to_src_desc_sets{};
     bool sr_to_src_ready = false;
+
+    // Pre-bound downscale_box descriptor sets for FG 512x288 downscaling:
+    //   virtual_sr: [image_idx * 3 + curr_ring] (lr_imgs[image_idx] -> down_imgs_xv[curr_ring])
+    //   native FG:  [curr_ring]                 (src_imgs[curr_ring] -> down_imgs_xv[curr_ring])
+    VkDescriptorPool fg_down_box_pool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> fg_down_box_sets;
 
     VkSampler linear_sampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
@@ -1604,9 +1929,10 @@ struct SwapchainState {
     VkFence fence_present = VK_NULL_HANDLE;
     bool present_fence_submitted = false;
 
-    // Zero-drain background NPU feeder: waits on fence_captures[cap_idx], copies captured pixels -> SHM,
-    // and runs NPU IPC completely off the game's present thread so CPU & GPU stay 100% overlapped!
+    // Zero-drain background NPU feeder: waits on cap_fence, copies captured pixels -> SHM,
+    // and runs NPU IPC completely off the game's present thread for BOTH SR-only and FG modes!
     struct AsyncNpuJob {
+        bool is_sr_only = false;
         bool is_sr_fg = false;
         bool is_2x = false;
         bool is_1440p = false;
@@ -1636,22 +1962,53 @@ struct SwapchainState {
     bool feeder_resp_ok = false;
     bool feeder_dev_lost = false;
     bool feeder_fence_signaled = false;
+    bool feeder_result_is_sr_only = false;
     uint32_t feeder_result_slot = 0;
     uint32_t feeder_result_cap = 0;
     AsyncNpuJob feeder_job{};
 
+    // Paced presenter thread: spaces interpolated + real presents evenly across T_real / mult
+    // (eliminating 3:1 VRR judder and MAILBOX dropped interpolated frames without FIFO lag buildup).
+    std::mutex pacer_mu;
+    std::condition_variable pacer_cv;
+    std::condition_variable pacer_done_cv;
+    std::thread pacer_thread;
+    bool pacer_running = false;
+    bool pacer_stop = false;
+    bool pacer_flush_now = false;
+    bool pacer_presenting = false;
+    VkQueue pacer_active_queue = VK_NULL_HANDLE;
+    std::deque<PacedPresentItem> pacer_queue;
+    VkResult pacer_last_err = VK_SUCCESS;
+    std::vector<size_t> pacer_bad_sem_slots;
+    std::atomic<uint32_t> pacer_presented_cnt{0};
+    Clock::time_point last_fg_burst_tp{};
+    bool has_fg_burst_tp = false;
+    double ema_frame_ns = 16666667.0;
+
     std::array<VkSemaphore, 3> sem_acquire{};
     std::array<VkSemaphore, 3> sem_chain{};
     std::array<VkSemaphore, PSEM_RING> sem_present{};
+    std::vector<VkSemaphore> retired_wsi_sems;
     size_t psem_cursor = 0;
 
     std::unique_ptr<NpuIpcClient> ipc;
+    // Main-thread snapshot of ipc state, refreshed ONLY when feeder_thread is idle
+    // so main thread never races feeder_thread's send_req/wait_resp/disconnect calls!
+    bool ipc_cached_connected = false;
+    uint64_t ipc_cached_epoch = 0;
+    uint32_t ipc_cached_caps = 0;
+    uint32_t ipc_cached_loaded = 0;
+    bool prev_want_npu_sr_fg = false;
     allyfg::ConfigWatcher cfg_watch;
     bool prev_enabled = true;
     bool prev_async = true;
     bool prev_sr_npu = true;
+    allyfg::PresentModeCfg prev_present_mode = allyfg::PresentModeCfg::Fifo;
     allyfg::ModelCfg prev_model = allyfg::ModelCfg::XdnaVfi;
     bool live_recreate_sent = false;
+    uint32_t recreate_retry_frames = 0;
+    uint32_t recreate_retry_count = 0;
 
     uint64_t frame_seq = 0;
     bool has_prev_frame = false;
@@ -1671,6 +2028,7 @@ struct SwapchainState {
                    uint32_t min_imgs,
                    bool sr_failed, bool sr_defer_nb, uint32_t win_xid, bool gs_x11,
                    bool fg_ready, bool fg_failed, bool fifo_ok,
+                   bool forced_fifo, VkPresentModeKHR orig_pm,
                    std::vector<VkImage> imgs, std::vector<GpuImage> v_lr_imgs,
                    const ProcessIdentity& proc)
         : dev(std::move(d)), surface(surf), swapchain(sc), sc_images(std::move(imgs)), lr_imgs(std::move(v_lr_imgs)),
@@ -1680,6 +2038,7 @@ struct SwapchainState {
           sr_deferred_non_bypass(sr_defer_nb), gamescope_x11_surface(gs_x11),
           sc_hdr_colorspace(is_gamescope_hdr_colorspace(color_space)), x11_window(win_xid),
           sc_fg_ready(fg_ready), fg_create_failed(fg_failed), fifo_mode_allowed(fifo_ok),
+          sc_forced_fifo(forced_fifo), orig_present_mode(orig_pm),
           app_name(proc.display_name),
           gen_id(g_swapchain_gen_counter.fetch_add(1)),
           ipc(std::make_unique<NpuIpcClient>(proc.display_name)),
@@ -1692,6 +2051,7 @@ struct SwapchainState {
         prev_enabled = cfg_watch.get().enabled && sc_fg_ready;
         prev_async = cfg_watch.get().async_npu;
         prev_sr_npu = cfg_watch.get().upscale_npu;
+        prev_present_mode = cfg_watch.get().present_mode;
         prev_model = cfg_watch.get().model;
         if (const char* disp = std::getenv("DISPLAY"); disp && disp[0] == ':') {
             char* endp = nullptr;
@@ -1737,15 +2097,26 @@ struct SwapchainState {
         return d.CreateSemaphore(d.device, &sci, nullptr, &sem) == VK_SUCCESS;
     }
 
-    // Ensure any caller-provided VkSwapchainPresentFenceInfoEXT fences are signaled on
-    // early-out or failed-present paths. vkd3d-proton (with Gamescope WSI's forced
-    // VK_EXT_swapchain_maintenance1) marks present_fence_in_flight=true BEFORE calling
-    // vkQueuePresentKHR and unconditionally calls vkWaitForFences(UINT64_MAX) even on
-    // VK_ERROR_OUT_OF_DATE_KHR; leaving a present fence unsignaled permanently deadlocks!
+    // Retire a semaphore that was already handed to downstream vkQueuePresentKHR (destroyed only in
+    // destroy_deferred_sems() after vkDestroySwapchainKHR so WSI never sees VUID-vkDestroySemaphore-semaphore-05149).
+    bool retire_and_replace_wsi_sem(DeviceData& d, VkSemaphore& sem) {
+        if (sem != VK_NULL_HANDLE) {
+            retired_wsi_sems.push_back(sem);
+            sem = VK_NULL_HANDLE;
+        }
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        return d.CreateSemaphore(d.device, &sci, nullptr, &sem) == VK_SUCCESS;
+    }
+
+    // Consume orig_info->pWaitSemaphores (per vkQueuePresentKHR spec on OUT_OF_DATE / SURFACE_LOST)
+    // and signal any caller-provided VkSwapchainPresentFenceInfoEXT fences on early-out paths where
+    // downstream vkQueuePresentKHR was NEVER called. (Once downstream vkQueuePresentKHR is called with
+    // the caller's fence, WSI owns that fence — never double-submit it or we violate VUID-vkQueueSubmit-fence-00064!)
     // Returns true if orig_info->pWaitSemaphores were consumed here.
     static bool signal_present_fences(DeviceData& d, VkQueue queue, const VkPresentInfoKHR* orig_info,
-                                      bool wait_already_consumed, bool wsi_was_called) {
-        if (!orig_info || !orig_info->pNext || !d.QueueSubmit) return false;
+                                      bool wait_already_consumed, bool /*unused*/ = false) {
+        if (!orig_info || !d.QueueSubmit) return false;
         std::vector<VkFence> fences;
         for (auto* p = reinterpret_cast<const VkBaseInStructure*>(orig_info->pNext); p; p = p->pNext) {
             if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
@@ -1754,33 +2125,33 @@ struct SwapchainState {
                 for (uint32_t i = 0; i < pf->swapchainCount; ++i) {
                     VkFence f = pf->pFences[i];
                     if (f == VK_NULL_HANDLE) continue;
-                    if (wsi_was_called) {
-                        if (!d.GetFenceStatus || d.GetFenceStatus(d.device, f) != VK_NOT_READY) continue;
-                    } else if (d.GetFenceStatus && d.GetFenceStatus(d.device, f) != VK_NOT_READY) {
+                    if (d.GetFenceStatus && d.GetFenceStatus(d.device, f) != VK_NOT_READY) {
                         continue;
                     }
                     fences.push_back(f);
                 }
             }
         }
-        if (fences.empty()) return false;
+        const bool need_consume = !wait_already_consumed
+            && orig_info->waitSemaphoreCount > 0 && orig_info->pWaitSemaphores;
+        if (fences.empty() && !need_consume) return false;
         bool consumed_now = false;
-        for (VkFence f : fences) {
-            if (!wait_already_consumed && !consumed_now
-                && orig_info->waitSemaphoreCount > 0 && orig_info->pWaitSemaphores) {
-                std::vector<VkPipelineStageFlags> wstages(
-                    orig_info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                VkSubmitInfo sub{};
-                sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                sub.waitSemaphoreCount = orig_info->waitSemaphoreCount;
-                sub.pWaitSemaphores = orig_info->pWaitSemaphores;
-                sub.pWaitDstStageMask = wstages.data();
-                if (d.QueueSubmit(queue, 1, &sub, f) == VK_SUCCESS) {
-                    consumed_now = true;
-                }
-            } else {
-                (void)d.QueueSubmit(queue, 0, nullptr, f);
+        if (need_consume) {
+            std::vector<VkPipelineStageFlags> wstages(
+                orig_info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            VkSubmitInfo sub{};
+            sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            sub.waitSemaphoreCount = orig_info->waitSemaphoreCount;
+            sub.pWaitSemaphores = orig_info->pWaitSemaphores;
+            sub.pWaitDstStageMask = wstages.data();
+            VkFence first_f = fences.empty() ? VK_NULL_HANDLE : fences[0];
+            if (d.locked_queue_submit(queue, 1, &sub, first_f) == VK_SUCCESS) {
+                consumed_now = true;
+                if (!fences.empty()) fences.erase(fences.begin());
             }
+        }
+        for (VkFence f : fences) {
+            (void)d.locked_queue_submit(queue, 0, nullptr, f);
         }
         return consumed_now;
     }
@@ -1798,11 +2169,15 @@ struct SwapchainState {
         if (!f.is_open()) return;
         auto ts = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        const float reported_sr_ms = sr_using_npu ? est_sr_npu_ms : 0.0f;
         const char* sr_backend_str = sr_using_npu
-            ? (sr_is_1440p ? "xdna_omni_1440p" : (sr_is_2x ? "xdna_omni_2x" : "xdna_tsr_15x"))
+            ? (sr_is_1440p ? "xdna_omni_1440p"
+                           : (sr_is_2x ? "xdna_omni_2x"
+                                       : (sr_using_omni ? "xdna_omni" : "xdna_tsr_15x")))
             : "catmull_rcas";
         f << "{\"ts\":" << ts
           << ",\"pid\":" << getpid()
+          << ",\"gen\":" << gen_id
           << ",\"app\":\"" << json_escape(app_name) << "\""
           << ",\"sr_active\":" << (sr_on ? "true" : "false")
           << ",\"fg_active\":" << (fg_on ? "true" : "false")
@@ -1811,7 +2186,7 @@ struct SwapchainState {
           << ",\"hr_w\":" << extent.width
           << ",\"hr_h\":" << extent.height
           << ",\"sr_backend\":\"" << sr_backend_str << "\""
-          << ",\"sr_npu_ms\":" << est_sr_npu_ms
+          << ",\"sr_npu_ms\":" << reported_sr_ms
           << ",\"sharpness\":" << cfg.upscale_sharpness
           << ",\"real_fps\":" << est_real_fps
           << ",\"out_fps\":" << est_out_fps
@@ -1827,7 +2202,7 @@ struct SwapchainState {
         if (!f.is_open()) return;
         std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         f.close();
-        std::string needle = "\"pid\":" + std::to_string(getpid()) + ",";
+        std::string needle = "\"pid\":" + std::to_string(getpid()) + ",\"gen\":" + std::to_string(gen_id) + ",";
         if (body.find(needle) != std::string::npos) {
             unlink(p.c_str());
         }
@@ -1835,22 +2210,34 @@ struct SwapchainState {
 
     bool probe_gamescope_bypass_throttled(bool force_now = false) const {
         if (!gamescope_x11_surface || x11_window == 0 || !dev || !dev->inst) return true;
-        auto now = Clock::now();
-        bool should_probe = force_now || (bypass_early_frames < 8u)
-            || (last_bypass_probe.time_since_epoch().count() == 0)
-            || (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_bypass_probe).count() >= 250);
+        bool should_probe = false;
+        {
+            std::lock_guard<std::mutex> blk(bypass_probe_mu);
+            auto now = Clock::now();
+            should_probe = force_now || (bypass_early_frames < 8u)
+                || (last_bypass_probe.time_since_epoch().count() == 0)
+                || (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_bypass_probe).count() >= 50);
+            if (should_probe) {
+                if (bypass_early_frames < 8u) bypass_early_frames++;
+                last_bypass_probe = now;
+            }
+        }
         if (should_probe) {
-            if (bypass_early_frames < 8u) bypass_early_frames++;
-            last_bypass_probe = now;
             std::vector<uint32_t> others;
             (void)dev->inst->get_x11_window(surface, &others);
-            cached_can_bypass = GamescopeXcbProbe::get().can_bypass(x11_window, sc_hdr_colorspace, others);
+            cached_can_bypass.store(
+                GamescopeXcbProbe::get().can_bypass(x11_window, sc_hdr_colorspace, others),
+                std::memory_order_release);
         }
-        return cached_can_bypass;
+        return cached_can_bypass.load(std::memory_order_acquire);
     }
 
-    bool is_synthetic_virtual_sr_mismatch(VkResult r) const {
+    bool is_synthetic_virtual_sr_mismatch(VkResult r, bool from_pacer = false, bool force_probe = false) const {
+        (void)from_pacer;
         if (!virtual_sr || (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR)) {
+            return false;
+        }
+        if (retired.load(std::memory_order_acquire)) {
             return false;
         }
         // If Gamescope XWayland bypass dropped to false (or AcquireNextImage detected non-bypass
@@ -1859,8 +2246,8 @@ struct SwapchainState {
         if (force_recreate_nonbypass.load(std::memory_order_acquire)) {
             return false;
         }
-        if (gamescope_x11_surface && !probe_gamescope_bypass_throttled()) {
-            return false;
+        if (gamescope_x11_surface) {
+            if (!probe_gamescope_bypass_throttled(force_probe)) return false;
         }
         // Gamescope WSI (XWayland / Steam Game Mode) presents our oversized HR swapchain
         // image cleanly via Wayland (consuming pWaitSemaphores and signaling present fences)
@@ -1900,6 +2287,89 @@ struct SwapchainState {
             return VK_ERROR_OUT_OF_DATE_KHR;
         }
         return r;
+    }
+
+    bool ensure_downbox_pipeline() {
+        if (downbox_pipeline != VK_NULL_HANDLE) return true;
+        if (!dev) return false;
+        auto& d = *dev;
+
+        auto fail_db = [&]() -> bool {
+            destroy_downbox_pipeline();
+            return false;
+        };
+
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (d.CreateSampler(d.device, &sci, nullptr, &downbox_sampler) != VK_SUCCESS) return fail_db();
+
+        VkDescriptorSetLayoutBinding bindings[2] = {};
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = 2;
+        dslci.pBindings = bindings;
+        if (d.CreateDescriptorSetLayout(d.device, &dslci, nullptr, &downbox_desc_layout) != VK_SUCCESS) return fail_db();
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DownBoxPushConstants)};
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &downbox_desc_layout;
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        if (d.CreatePipelineLayout(d.device, &plci, nullptr, &downbox_pipe_layout) != VK_SUCCESS) return fail_db();
+
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = sizeof(allyfg::kDownscaleBoxRgba8Spv);
+        smci.pCode = allyfg::kDownscaleBoxRgba8Spv;
+        if (d.CreateShaderModule(d.device, &smci, nullptr, &downbox_shader_mod) != VK_SUCCESS) return fail_db();
+
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = downbox_shader_mod;
+        cpci.stage.pName = "main";
+        cpci.layout = downbox_pipe_layout;
+        if (d.CreateComputePipelines(d.device, VK_NULL_HANDLE, 1, &cpci, nullptr, &downbox_pipeline) != VK_SUCCESS) return fail_db();
+        return true;
+    }
+
+    void destroy_downbox_pipeline() {
+        if (!dev) return;
+        auto& d = *dev;
+        if (downbox_pipeline)    { d.DestroyPipeline(d.device, downbox_pipeline, nullptr); downbox_pipeline = VK_NULL_HANDLE; }
+        if (downbox_shader_mod)  { d.DestroyShaderModule(d.device, downbox_shader_mod, nullptr); downbox_shader_mod = VK_NULL_HANDLE; }
+        if (downbox_pipe_layout) { d.DestroyPipelineLayout(d.device, downbox_pipe_layout, nullptr); downbox_pipe_layout = VK_NULL_HANDLE; }
+        if (downbox_desc_layout) { d.DestroyDescriptorSetLayout(d.device, downbox_desc_layout, nullptr); downbox_desc_layout = VK_NULL_HANDLE; }
+        if (downbox_sampler)     { d.DestroySampler(d.device, downbox_sampler, nullptr); downbox_sampler = VK_NULL_HANDLE; }
+    }
+
+    void record_downscale_box(VkCommandBuffer cb, VkDescriptorSet dset,
+                              uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h) {
+        auto& d = *dev;
+        d.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, downbox_pipeline);
+        d.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, downbox_pipe_layout, 0, 1, &dset, 0, nullptr);
+        const uint32_t flags = (is_srgb_format(sc_format) ? 1u : 0u)
+                             | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u);
+        DownBoxPushConstants pc{
+            static_cast<float>(src_w),
+            static_cast<float>(src_h),
+            static_cast<float>(dst_w),
+            static_cast<float>(dst_h),
+            flags,
+        };
+        d.CmdPushConstants(cb, downbox_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        d.CmdDispatch(cb, (dst_w + 15u) / 16u, (dst_h + 15u) / 16u, 1u);
     }
 
     bool init_sr_gpu(uint32_t qf) {
@@ -1950,25 +2420,48 @@ struct SwapchainState {
         const VkDeviceSize res_buf_sz = sr_is_1440p ? allyfg::SR1440_OUT_BYTES
                                       : (is_npu_sr_geom ? allyfg::SR_OUT_BYTES : 256u);
         sr_res_buf_sz = res_buf_sz;
-        if (!sr_res_buf.create(d, res_buf_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false))
-            return fail_sr();
-        std::memset(sr_res_buf.mapped, 0, static_cast<size_t>(res_buf_sz));
+        for (size_t rb = 0; rb < 2; ++rb) {
+            if (!sr_res_bufs[rb].create(d, res_buf_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, true))
+                return fail_sr();
+            std::memset(sr_res_bufs[rb].mapped, 0, static_cast<size_t>(res_buf_sz));
+            sr_res_last_img[rb] = UINT32_MAX;
+        }
 
         sr_npu_cap_ready = false;
-        if (is_npu_sr_geom) {
-            const bool linear_cap = srgb || (sc_format == VK_FORMAT_R16G16B16A16_SFLOAT);
-            const VkFormat cap_fmt = linear_cap ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        sr_ring_has_unorm = false;
+        if (is_npu_sr_geom && ensure_downbox_pipeline()) {
+            const VkFormat unorm_fmt = srgb_to_unorm_format(sc_format);
             bool ok = true;
             for (size_t i = 0; i < 2 && ok; ++i) {
-                ok = sr_cap_imgs[i].create(d, sr_cap_w, sr_cap_h, cap_fmt,
-                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                // Storage image MUST be R8G8B8A8_UNORM; downscale_box.comp encodes perceptual sRGB / scRGB Reinhard!
+                ok = sr_cap_imgs[i].create(d, sr_cap_w, sr_cap_h, VK_FORMAT_R8G8B8A8_UNORM,
+                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
                   && sr_in_stages[i].create(d, sr_cap_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
             }
+            bool all_ring_unorm = (unorm_fmt != VK_FORMAT_UNDEFINED);
             for (size_t i = 0; i < 3 && ok; ++i) {
-                ok = sr_lr_ring[i].create(d, lr_extent.width, lr_extent.height, sc_format,
-                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                bool created = false;
+                if (unorm_fmt != VK_FORMAT_UNDEFINED) {
+                    VkFormat fmts[2] = {sc_format, unorm_fmt};
+                    VkImageFormatListCreateInfo fl{};
+                    fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+                    fl.viewFormatCount = 2;
+                    fl.pViewFormats = fmts;
+                    created = sr_lr_ring[i].create(d, lr_extent.width, lr_extent.height, sc_format,
+                                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                                   VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &fl, 0u,
+                                                   VK_SHARING_MODE_EXCLUSIVE, 0u, nullptr, unorm_fmt);
+                }
+                if (!created) {
+                    all_ring_unorm = false;
+                    created = sr_lr_ring[i].create(d, lr_extent.width, lr_extent.height, sc_format,
+                                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                }
+                if (!created || sr_lr_ring[i].unorm_view == VK_NULL_HANDLE) all_ring_unorm = false;
+                ok = created;
             }
             if (ok) {
+                sr_ring_has_unorm = all_ring_unorm;
                 sr_npu_cap_ready = true;
             } else {
                 for (auto& c : sr_cap_imgs)  c.destroy(d);
@@ -1999,7 +2492,8 @@ struct SwapchainState {
         if (d.CreateDescriptorSetLayout(d.device, &dslci, nullptr, &sr_desc_layout) != VK_SUCCESS) return fail_sr();
 
         const uint32_t n = static_cast<uint32_t>(lr_imgs.size());
-        const uint32_t total_sets = n + (sr_npu_cap_ready ? 3u : 0u);
+        const uint32_t sets_per_rb = n + (sr_npu_cap_ready ? 3u : 0u);
+        const uint32_t total_sets = sets_per_rb * 2u;
         VkDescriptorPoolSize psizes[3] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, total_sets},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          total_sets},
@@ -2020,15 +2514,16 @@ struct SwapchainState {
         dsai.descriptorSetCount = total_sets;
         dsai.pSetLayouts = layouts.data();
         if (d.AllocateDescriptorSets(d.device, &dsai, all_sets.data()) != VK_SUCCESS) return fail_sr();
-        sr_desc_sets.assign(all_sets.begin(), all_sets.begin() + n);
-        if (sr_npu_cap_ready) {
-            for (size_t i = 0; i < 3; ++i) sr_ring_desc_sets[i] = all_sets[n + i];
+
+        sr_lr_has_unorm = !lr_imgs.empty();
+        for (const auto& li : lr_imgs) {
+            if (li.unorm_view == VK_NULL_HANDLE) { sr_lr_has_unorm = false; break; }
         }
 
-        auto write_sr_set = [&](VkDescriptorSet dst_set, VkImageView lr_view) {
+        auto write_sr_set = [&](VkDescriptorSet dst_set, VkImageView lr_view, VkBuffer res_buf) {
             VkDescriptorImageInfo di0{sr_sampler, lr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo di1{VK_NULL_HANDLE, sr_out_img.view, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorBufferInfo db2{sr_res_buf.buf, 0, res_buf_sz};
+            VkDescriptorBufferInfo db2{res_buf, 0, res_buf_sz};
             VkWriteDescriptorSet ws[3] = {};
             ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[0].dstSet = dst_set; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
@@ -2041,9 +2536,61 @@ struct SwapchainState {
             ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo = &db2;
             d.UpdateDescriptorSets(d.device, 3, ws, 0, nullptr);
         };
-        for (uint32_t i = 0; i < n; ++i) write_sr_set(sr_desc_sets[i], lr_imgs[i].view);
+        for (size_t rb = 0; rb < 2; ++rb) {
+            const size_t base = rb * sets_per_rb;
+            sr_desc_sets[rb].assign(all_sets.begin() + static_cast<ptrdiff_t>(base),
+                                    all_sets.begin() + static_cast<ptrdiff_t>(base + n));
+            for (uint32_t i = 0; i < n; ++i) {
+                VkImageView v = (sr_lr_has_unorm && lr_imgs[i].unorm_view) ? lr_imgs[i].unorm_view : lr_imgs[i].view;
+                write_sr_set(sr_desc_sets[rb][i], v, sr_res_bufs[rb].buf);
+            }
+            if (sr_npu_cap_ready) {
+                for (size_t i = 0; i < 3; ++i) {
+                    sr_ring_desc_sets[rb][i] = all_sets[base + n + i];
+                    VkImageView v = (sr_ring_has_unorm && sr_lr_ring[i].unorm_view) ? sr_lr_ring[i].unorm_view : sr_lr_ring[i].view;
+                    write_sr_set(sr_ring_desc_sets[rb][i], v, sr_res_bufs[rb].buf);
+                }
+            }
+        }
+
+        // Pre-allocate static downscale_box descriptor sets [image_idx][cap_cur] for SR capture
         if (sr_npu_cap_ready) {
-            for (size_t i = 0; i < 3; ++i) write_sr_set(sr_ring_desc_sets[i], sr_lr_ring[i].view);
+            const uint32_t cap_sets_n = n * 2u;
+            VkDescriptorPoolSize cps[2] = {
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, cap_sets_n},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          cap_sets_n},
+            };
+            VkDescriptorPoolCreateInfo cpdp{};
+            cpdp.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            cpdp.maxSets = cap_sets_n;
+            cpdp.poolSizeCount = 2;
+            cpdp.pPoolSizes = cps;
+            if (d.CreateDescriptorPool(d.device, &cpdp, nullptr, &sr_cap_box_pool) != VK_SUCCESS) return fail_sr();
+            std::vector<VkDescriptorSetLayout> dls(cap_sets_n, downbox_desc_layout);
+            std::vector<VkDescriptorSet> csets(cap_sets_n, VK_NULL_HANDLE);
+            VkDescriptorSetAllocateInfo csai{};
+            csai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            csai.descriptorPool = sr_cap_box_pool;
+            csai.descriptorSetCount = cap_sets_n;
+            csai.pSetLayouts = dls.data();
+            if (d.AllocateDescriptorSets(d.device, &csai, csets.data()) != VK_SUCCESS) return fail_sr();
+            sr_cap_box_sets.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                for (size_t c = 0; c < 2; ++c) {
+                    VkDescriptorSet ds = csets[i * 2u + c];
+                    sr_cap_box_sets[i][c] = ds;
+                    VkDescriptorImageInfo d0{downbox_sampler, lr_imgs[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorImageInfo d1{VK_NULL_HANDLE, sr_cap_imgs[c].view, VK_IMAGE_LAYOUT_GENERAL};
+                    VkWriteDescriptorSet ws[2] = {};
+                    ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[0].dstSet = ds; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
+                    ws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[0].pImageInfo = &d0;
+                    ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[1].dstSet = ds; ws[1].dstBinding = 1; ws[1].descriptorCount = 1;
+                    ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ws[1].pImageInfo = &d1;
+                    d.UpdateDescriptorSets(d.device, 2, ws, 0, nullptr);
+                }
+            }
         }
 
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SrPushConstants)};
@@ -2126,8 +2673,10 @@ struct SwapchainState {
     }
 
     bool drain_sr_caps() {
+        bool hr = false, ok_f = false;
+        uint32_t sl = 0;
+        bool ok = collect_feeder(hr, ok_f, sl);
         auto& d = *dev;
-        bool ok = true;
         for (size_t i = 0; i < 2; ++i) {
             if (!wait_and_reset_fence(d, sr_fence_caps[i], sr_cap_submitted[i])) {
                 ok = false;
@@ -2160,17 +2709,17 @@ struct SwapchainState {
         const bool wide = is_wide_or_hdr_format(sc_format);
         const bool use_fp16 = srgb || wide;
         const VkFormat work_fmt = use_fp16 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
-        // Convert linear scRGB (R16G16B16A16_SFLOAT) and sRGB swapchains to perceptual sRGB bytes for XDNA-VFI
-        const VkFormat down_fmt = (srgb || sc_format == VK_FORMAT_R16G16B16A16_SFLOAT)
-                                    ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        // downscale_box.comp encodes perceptual sRGB / scRGB Reinhard into R8G8B8A8_UNORM so BOTH
+        // NPU INT8 inputs AND dualpyr_4tap.comp td0/td1 fetches live in the exact same perceptual space!
+        if (!ensure_downbox_pipeline()) return fail_fg();
 
         for (int i = 0; i < 3; ++i) {
             if (!src_imgs[i].create(d, extent.width, extent.height, work_fmt,
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
                     | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
                 return fail_fg();
-            if (!down_imgs_xv[i].create(d, allyfg::XV_ENC_W, allyfg::XV_ENC_H, down_fmt,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+            if (!down_imgs_xv[i].create(d, allyfg::XV_ENC_W, allyfg::XV_ENC_H, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
                 return fail_fg();
         }
         if (!out_img.create(d, extent.width, extent.height, work_fmt,
@@ -2217,53 +2766,114 @@ struct SwapchainState {
             if (!down_stages[i].create(d, allyfg::MAX_IN_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
                 return fail_fg();
         }
-        if (!flow_stage.create(d, allyfg::MAX_OUT_F16_COUNT * sizeof(uint16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false))
+        if (!flow_stage.create(d, allyfg::MAX_OUT_F16_COUNT * sizeof(uint16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, true))
             return fail_fg();
 
-        // Pre-bind 6 descriptor sets [lr_slot 0..1][dst_ring 0..2] so sr_upscale.comp writes directly into src_imgs[dst_ring]!
+        // Pre-bind 18 descriptor sets [rb 0..1][lr_slot 0..2][dst_ring 0..2] so sr_upscale.comp writes directly into src_imgs[dst_ring]!
         sr_to_src_ready = false;
-        if (virtual_sr && sr_ready && sr_npu_cap_ready && sr_desc_layout && sr_sampler && sr_res_buf.buf && sr_res_buf_sz > 0) {
+        if (virtual_sr && sr_ready && sr_npu_cap_ready && sr_desc_layout && sr_sampler
+            && sr_res_bufs[0].buf && sr_res_bufs[1].buf && sr_res_buf_sz > 0) {
+            constexpr uint32_t kNumSets = 18u;
             VkDescriptorPoolSize srp[3] = {
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6},
-                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          6},
-                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         6},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kNumSets},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          kNumSets},
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         kNumSets},
             };
             VkDescriptorPoolCreateInfo srpci{};
             srpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            srpci.maxSets = 6;
+            srpci.maxSets = kNumSets;
             srpci.poolSizeCount = 3;
             srpci.pPoolSizes = srp;
             if (d.CreateDescriptorPool(d.device, &srpci, nullptr, &sr_to_src_desc_pool) == VK_SUCCESS) {
-                VkDescriptorSetLayout sls[6] = {sr_desc_layout, sr_desc_layout, sr_desc_layout,
-                                                sr_desc_layout, sr_desc_layout, sr_desc_layout};
-                VkDescriptorSet sets[6] = {};
+                std::array<VkDescriptorSetLayout, kNumSets> sls;
+                sls.fill(sr_desc_layout);
+                std::array<VkDescriptorSet, kNumSets> sets{};
                 VkDescriptorSetAllocateInfo srai{};
                 srai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
                 srai.descriptorPool = sr_to_src_desc_pool;
-                srai.descriptorSetCount = 6;
-                srai.pSetLayouts = sls;
-                if (d.AllocateDescriptorSets(d.device, &srai, sets) == VK_SUCCESS) {
-                    for (size_t lr_i = 0; lr_i < 2; ++lr_i) {
-                        for (size_t dst_i = 0; dst_i < 3; ++dst_i) {
-                            VkDescriptorSet s = sets[lr_i * 3 + dst_i];
-                            sr_to_src_desc_sets[lr_i][dst_i] = s;
-                            VkDescriptorImageInfo di0{sr_sampler, sr_lr_ring[lr_i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                            VkDescriptorImageInfo di1{VK_NULL_HANDLE, src_imgs[dst_i].view, VK_IMAGE_LAYOUT_GENERAL};
-                            VkDescriptorBufferInfo db2{sr_res_buf.buf, 0, sr_res_buf_sz};
-                            VkWriteDescriptorSet ws[3] = {};
-                            ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            ws[0].dstSet = s; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
-                            ws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[0].pImageInfo = &di0;
-                            ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            ws[1].dstSet = s; ws[1].dstBinding = 1; ws[1].descriptorCount = 1;
-                            ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ws[1].pImageInfo = &di1;
-                            ws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            ws[2].dstSet = s; ws[2].dstBinding = 2; ws[2].descriptorCount = 1;
-                            ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo = &db2;
-                            d.UpdateDescriptorSets(d.device, 3, ws, 0, nullptr);
+                srai.descriptorSetCount = kNumSets;
+                srai.pSetLayouts = sls.data();
+                if (d.AllocateDescriptorSets(d.device, &srai, sets.data()) == VK_SUCCESS) {
+                    size_t idx = 0;
+                    for (size_t rb = 0; rb < 2; ++rb) {
+                        for (size_t lr_i = 0; lr_i < 3; ++lr_i) {
+                            VkImageView lrv = (sr_ring_has_unorm && sr_lr_ring[lr_i].unorm_view)
+                                            ? sr_lr_ring[lr_i].unorm_view : sr_lr_ring[lr_i].view;
+                            for (size_t dst_i = 0; dst_i < 3; ++dst_i) {
+                                VkDescriptorSet s = sets[idx++];
+                                sr_to_src_desc_sets[rb][lr_i][dst_i] = s;
+                                VkDescriptorImageInfo di0{sr_sampler, lrv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                                VkDescriptorImageInfo di1{VK_NULL_HANDLE, src_imgs[dst_i].view, VK_IMAGE_LAYOUT_GENERAL};
+                                VkDescriptorBufferInfo db2{sr_res_bufs[rb].buf, 0, sr_res_buf_sz};
+                                VkWriteDescriptorSet ws[3] = {};
+                                ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                ws[0].dstSet = s; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
+                                ws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[0].pImageInfo = &di0;
+                                ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                ws[1].dstSet = s; ws[1].dstBinding = 1; ws[1].descriptorCount = 1;
+                                ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ws[1].pImageInfo = &di1;
+                                ws[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                ws[2].dstSet = s; ws[2].dstBinding = 2; ws[2].descriptorCount = 1;
+                                ws[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; ws[2].pBufferInfo = &db2;
+                                d.UpdateDescriptorSets(d.device, 3, ws, 0, nullptr);
+                            }
                         }
                     }
                     sr_to_src_ready = true;
+                }
+            }
+        }
+
+        // Pre-bind static downscale_box descriptor sets for 512x288 perceptual downscaling
+        {
+            const uint32_t dsets_n = virtual_sr ? (static_cast<uint32_t>(lr_imgs.size()) * 3u) : 3u;
+            VkDescriptorPoolSize dps[2] = {
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, dsets_n},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          dsets_n},
+            };
+            VkDescriptorPoolCreateInfo dp_ci{};
+            dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            dp_ci.maxSets = dsets_n;
+            dp_ci.poolSizeCount = 2;
+            dp_ci.pPoolSizes = dps;
+            if (d.CreateDescriptorPool(d.device, &dp_ci, nullptr, &fg_down_box_pool) != VK_SUCCESS) return fail_fg();
+            std::vector<VkDescriptorSetLayout> dls(dsets_n, downbox_desc_layout);
+            fg_down_box_sets.assign(dsets_n, VK_NULL_HANDLE);
+            VkDescriptorSetAllocateInfo ds_ai{};
+            ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ds_ai.descriptorPool = fg_down_box_pool;
+            ds_ai.descriptorSetCount = dsets_n;
+            ds_ai.pSetLayouts = dls.data();
+            if (d.AllocateDescriptorSets(d.device, &ds_ai, fg_down_box_sets.data()) != VK_SUCCESS) return fail_fg();
+            if (virtual_sr) {
+                for (size_t i = 0; i < lr_imgs.size(); ++i) {
+                    for (size_t r = 0; r < 3; ++r) {
+                        VkDescriptorSet ds = fg_down_box_sets[i * 3u + r];
+                        VkDescriptorImageInfo d0{downbox_sampler, lr_imgs[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                        VkDescriptorImageInfo d1{VK_NULL_HANDLE, down_imgs_xv[r].view, VK_IMAGE_LAYOUT_GENERAL};
+                        VkWriteDescriptorSet ws[2] = {};
+                        ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        ws[0].dstSet = ds; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
+                        ws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[0].pImageInfo = &d0;
+                        ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        ws[1].dstSet = ds; ws[1].dstBinding = 1; ws[1].descriptorCount = 1;
+                        ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ws[1].pImageInfo = &d1;
+                        d.UpdateDescriptorSets(d.device, 2, ws, 0, nullptr);
+                    }
+                }
+            } else {
+                for (size_t r = 0; r < 3; ++r) {
+                    VkDescriptorSet ds = fg_down_box_sets[r];
+                    VkDescriptorImageInfo d0{downbox_sampler, src_imgs[r].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    VkDescriptorImageInfo d1{VK_NULL_HANDLE, down_imgs_xv[r].view, VK_IMAGE_LAYOUT_GENERAL};
+                    VkWriteDescriptorSet ws[2] = {};
+                    ws[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[0].dstSet = ds; ws[0].dstBinding = 0; ws[0].descriptorCount = 1;
+                    ws[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ws[0].pImageInfo = &d0;
+                    ws[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    ws[1].dstSet = ds; ws[1].dstBinding = 1; ws[1].descriptorCount = 1;
+                    ws[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; ws[1].pImageInfo = &d1;
+                    d.UpdateDescriptorSets(d.device, 2, ws, 0, nullptr);
                 }
             }
         }
@@ -2388,6 +2998,7 @@ struct SwapchainState {
     }
 
     void destroy_sr_gpu(bool destroy_sems = true) {
+        stop_feeder();
         if (!dev) return;
         auto& d = *dev;
         // Wait only on our own fences (NEVER vkDeviceWaitIdle, which races concurrent app queues!)
@@ -2413,21 +3024,27 @@ struct SwapchainState {
         sr_cap_submitted = {false, false};
         sr_cmd_bufs.clear();
         sr_cmd_caps = {};
-        if (sr_cmd_pool)    { d.DestroyCommandPool(d.device, sr_cmd_pool, nullptr); sr_cmd_pool = VK_NULL_HANDLE; }
-        if (sr_pipeline)    { d.DestroyPipeline(d.device, sr_pipeline, nullptr); sr_pipeline = VK_NULL_HANDLE; }
-        if (sr_shader_mod)  { d.DestroyShaderModule(d.device, sr_shader_mod, nullptr); sr_shader_mod = VK_NULL_HANDLE; }
-        if (sr_pipe_layout) { d.DestroyPipelineLayout(d.device, sr_pipe_layout, nullptr); sr_pipe_layout = VK_NULL_HANDLE; }
-        if (sr_desc_pool)   { d.DestroyDescriptorPool(d.device, sr_desc_pool, nullptr); sr_desc_pool = VK_NULL_HANDLE; }
-        sr_desc_sets.clear();
+        if (sr_cmd_pool)     { d.DestroyCommandPool(d.device, sr_cmd_pool, nullptr); sr_cmd_pool = VK_NULL_HANDLE; }
+        if (sr_pipeline)     { d.DestroyPipeline(d.device, sr_pipeline, nullptr); sr_pipeline = VK_NULL_HANDLE; }
+        if (sr_shader_mod)   { d.DestroyShaderModule(d.device, sr_shader_mod, nullptr); sr_shader_mod = VK_NULL_HANDLE; }
+        if (sr_pipe_layout)  { d.DestroyPipelineLayout(d.device, sr_pipe_layout, nullptr); sr_pipe_layout = VK_NULL_HANDLE; }
+        if (sr_cap_box_pool) { d.DestroyDescriptorPool(d.device, sr_cap_box_pool, nullptr); sr_cap_box_pool = VK_NULL_HANDLE; }
+        sr_cap_box_sets.clear();
+        if (sr_desc_pool)    { d.DestroyDescriptorPool(d.device, sr_desc_pool, nullptr); sr_desc_pool = VK_NULL_HANDLE; }
+        sr_desc_sets[0].clear();
+        sr_desc_sets[1].clear();
         sr_ring_desc_sets = {};
-        if (sr_desc_layout) { d.DestroyDescriptorSetLayout(d.device, sr_desc_layout, nullptr); sr_desc_layout = VK_NULL_HANDLE; }
-        if (sr_sampler)     { d.DestroySampler(d.device, sr_sampler, nullptr); sr_sampler = VK_NULL_HANDLE; }
+        if (sr_desc_layout)  { d.DestroyDescriptorSetLayout(d.device, sr_desc_layout, nullptr); sr_desc_layout = VK_NULL_HANDLE; }
+        if (sr_sampler)      { d.DestroySampler(d.device, sr_sampler, nullptr); sr_sampler = VK_NULL_HANDLE; }
         for (auto& s : sr_in_stages) s.destroy(d);
-        sr_res_buf.destroy(d);
+        for (auto& b : sr_res_bufs)  b.destroy(d);
+        sr_res_last_img = {UINT32_MAX, UINT32_MAX};
         sr_res_buf_sz = 0;
         for (auto& r : sr_lr_ring)   r.destroy(d);
         for (auto& c : sr_cap_imgs)  c.destroy(d);
         sr_out_img.destroy(d);
+        sr_lr_has_unorm = false;
+        sr_ring_has_unorm = false;
         sr_npu_cap_ready = false;
         sr_is_2x = false;
         sr_is_1440p = false;
@@ -2467,24 +3084,36 @@ struct SwapchainState {
             if (fence_ok && ipc) {
                 auto* shm = ipc->shm();
                 if (shm && job.shm_slot < allyfg::SHM_SLOTS) {
-                    auto& fslot = shm->slots[job.shm_slot];
-                    fslot.seq = job.seq;
-                    fslot.gen = job.gen;
-                    fslot.flags = 0;
-                    fslot.model_id = allyfg::MODEL_XDNA_VFI;
-                    fslot.in_w = job.req_in_w;
-                    fslot.in_h = job.req_in_h;
-                    if (job.copy_down && job.down_src) {
-                        std::memcpy(fslot.in_pixels, job.down_src, job.req_in_bytes);
-                    }
-                    if (job.is_sr_fg && job.sr_src) {
-                        auto& sslot = shm->sr_slots[job.shm_slot];
-                        sslot.seq = job.seq;
-                        sslot.gen = job.gen;
-                        sslot.flags = job.is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u;
-                        sslot.in_w = job.sr_cap_w;
-                        sslot.in_h = job.sr_cap_h;
-                        std::memcpy(sslot.in_pixels, job.sr_src, job.sr_cap_bytes);
+                    if (job.is_sr_only) {
+                        if (job.sr_src) {
+                            auto& sslot = shm->sr_slots[job.shm_slot];
+                            sslot.seq = job.seq;
+                            sslot.gen = job.gen;
+                            sslot.flags = job.is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u;
+                            sslot.in_w = job.sr_cap_w;
+                            sslot.in_h = job.sr_cap_h;
+                            std::memcpy(sslot.in_pixels, job.sr_src, job.sr_cap_bytes);
+                        }
+                    } else {
+                        auto& fslot = shm->slots[job.shm_slot];
+                        fslot.seq = job.seq;
+                        fslot.gen = job.gen;
+                        fslot.flags = 0;
+                        fslot.model_id = allyfg::MODEL_XDNA_VFI;
+                        fslot.in_w = job.req_in_w;
+                        fslot.in_h = job.req_in_h;
+                        if (job.copy_down && job.down_src) {
+                            std::memcpy(fslot.in_pixels, job.down_src, job.req_in_bytes);
+                        }
+                        if (job.is_sr_fg && job.sr_src) {
+                            auto& sslot = shm->sr_slots[job.shm_slot];
+                            sslot.seq = job.seq;
+                            sslot.gen = job.gen;
+                            sslot.flags = job.is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u;
+                            sslot.in_w = job.sr_cap_w;
+                            sslot.in_h = job.sr_cap_h;
+                            std::memcpy(sslot.in_pixels, job.sr_src, job.sr_cap_bytes);
+                        }
                     }
                     if (ipc->send_req(job.req, job.is_2x, job.is_1440p)) {
                         allyfg::IpcResp resp{};
@@ -2502,11 +3131,34 @@ struct SwapchainState {
                 feeder_resp_ok = resp_ok;
                 feeder_dev_lost = dev_lost;
                 feeder_fence_signaled = fence_ok;
+                feeder_result_is_sr_only = job.is_sr_only;
                 feeder_result_slot = job.shm_slot;
                 feeder_result_cap = job.cap_idx;
             }
             feeder_cv.notify_all();
         }
+    }
+
+    bool is_feeder_busy() {
+        if (!feeder_running) return false;
+        std::lock_guard<std::mutex> lk(feeder_mu);
+        return feeder_has_job;
+    }
+
+    // Must ONLY be called when feeder_thread is idle (not executing a job)!
+    void refresh_ipc_snapshot() {
+        if (!ipc || !ipc->is_connected()) {
+            ipc_cached_connected = false;
+            ipc_cached_epoch = 0;
+            ipc_cached_caps = 0;
+            ipc_cached_loaded = 0;
+            return;
+        }
+        auto* s = ipc->shm();
+        ipc_cached_connected = (s != nullptr);
+        ipc_cached_epoch = ipc->connect_epoch();
+        ipc_cached_caps = s ? s->has_sr_model : 0u;
+        ipc_cached_loaded = s ? __atomic_load_n(&s->loaded_models, __ATOMIC_ACQUIRE) : 0u;
     }
 
     void ensure_feeder_started() {
@@ -2524,9 +3176,13 @@ struct SwapchainState {
         out_has_res = false;
         out_resp_ok = false;
         out_slot = 0;
-        if (!feeder_running) return true;
+        if (!feeder_running) {
+            refresh_ipc_snapshot();
+            return true;
+        }
         bool dev_lost = false;
         bool fence_sig = false;
+        bool res_is_sr_only = false;
         uint32_t cap_c = 0;
         {
             std::unique_lock<std::mutex> lk(feeder_mu);
@@ -2538,18 +3194,25 @@ struct SwapchainState {
                 cap_c = feeder_result_cap;
                 fence_sig = feeder_fence_signaled;
                 dev_lost = feeder_dev_lost;
+                res_is_sr_only = feeder_result_is_sr_only;
                 feeder_has_result = false;
                 feeder_dev_lost = false;
                 feeder_fence_signaled = false;
+                feeder_result_is_sr_only = false;
             }
         }
+        refresh_ipc_snapshot();
         if (dev_lost) return false;
-        if (out_has_res && cap_c < 2 && dev && fence_captures[cap_c]) {
-            if (fence_sig) {
-                dev->ResetFences(dev->device, 1, &fence_captures[cap_c]);
-                fg_cap_submitted[cap_c] = false;
-            } else if (!wait_and_reset_fence(*dev, fence_captures[cap_c], fg_cap_submitted[cap_c])) {
-                return false;
+        if (out_has_res && cap_c < 2 && dev) {
+            VkFence& f_ref = res_is_sr_only ? sr_fence_caps[cap_c] : fence_captures[cap_c];
+            bool& sub_ref  = res_is_sr_only ? sr_cap_submitted[cap_c] : fg_cap_submitted[cap_c];
+            if (f_ref) {
+                if (fence_sig) {
+                    dev->ResetFences(dev->device, 1, &f_ref);
+                    sub_ref = false;
+                } else if (!wait_and_reset_fence(*dev, f_ref, sub_ref)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -2583,9 +3246,196 @@ struct SwapchainState {
         feeder_has_result = false;
         feeder_dev_lost = false;
         feeder_fence_signaled = false;
+        feeder_result_is_sr_only = false;
+    }
+
+    void pacer_loop() {
+        while (true) {
+            PacedPresentItem item{};
+            {
+                std::unique_lock<std::mutex> lk(pacer_mu);
+                pacer_cv.wait(lk, [&]() { return pacer_stop || !pacer_queue.empty(); });
+                if (pacer_stop && pacer_queue.empty()) break;
+                item = pacer_queue.front();
+                if (!pacer_flush_now && !pacer_stop) {
+                    pacer_cv.wait_until(lk, item.target_tp, [&]() { return pacer_stop || pacer_flush_now; });
+                }
+                pacer_queue.pop_front();
+                if (pacer_queue.empty()) pacer_flush_now = false;
+                pacer_presenting = true;
+                pacer_active_queue = item.queue;
+            }
+
+            // Reconstruct deep-copied pNext chain strictly on this thread's stack (zero caller stack pointers!)
+            VkSwapchainPresentFenceInfoEXT p_fence{};
+            VkSwapchainPresentModeInfoEXT  p_mode{};
+            VkPresentIdKHR                 p_id{};
+            VkDeviceGroupPresentInfoKHR    p_dg{};
+            VkBaseOutStructure* head = nullptr;
+            auto push_node = [&](VkBaseOutStructure* n) {
+                n->pNext = head;
+                head = n;
+            };
+            if (item.has_dg) {
+                p_dg.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR;
+                p_dg.swapchainCount = 1;
+                p_dg.pDeviceMasks = &item.dg_mask;
+                p_dg.mode = item.dg_mode;
+                push_node(reinterpret_cast<VkBaseOutStructure*>(&p_dg));
+            }
+            if (item.has_id) {
+                p_id.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+                p_id.swapchainCount = 1;
+                p_id.pPresentIds = &item.present_id;
+                push_node(reinterpret_cast<VkBaseOutStructure*>(&p_id));
+            }
+            if (item.has_mode) {
+                p_mode.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
+                p_mode.swapchainCount = 1;
+                p_mode.pPresentModes = &item.mode;
+                push_node(reinterpret_cast<VkBaseOutStructure*>(&p_mode));
+            }
+            if (item.has_fence) {
+                p_fence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+                p_fence.swapchainCount = 1;
+                p_fence.pFences = &item.fence;
+                push_node(reinterpret_cast<VkBaseOutStructure*>(&p_fence));
+            }
+
+            VkSemaphore wsems[2];
+            uint32_t wcnt = 0;
+            if (item.wait_sem)  wsems[wcnt++] = item.wait_sem;
+            if (item.wait_sem2) wsems[wcnt++] = item.wait_sem2;
+
+            VkPresentInfoKHR pi{};
+            pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+            pi.pNext = head;
+            pi.waitSemaphoreCount = wcnt;
+            pi.pWaitSemaphores = (wcnt > 0) ? wsems : nullptr;
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &swapchain;
+            pi.pImageIndices = &item.img_idx;
+
+            VkResult raw_pr = VK_ERROR_DEVICE_LOST;
+            if (dev) {
+                raw_pr = dev->locked_queue_present(item.queue, &pi);
+            }
+            VkResult norm_pr = is_synthetic_virtual_sr_mismatch(raw_pr, /*from_pacer=*/true, /*force_probe=*/item.has_fence)
+                             ? VK_SUCCESS : raw_pr;
+            bool record_bad_sem = false;
+            bool record_bad_sem2 = false;
+            if (norm_pr < 0) {
+                if (norm_pr != VK_ERROR_DEVICE_LOST && dev) {
+                    (void)dev->locked_queue_wait_idle(item.queue);
+                    record_bad_sem = (item.psem_slot < sem_present.size());
+                    record_bad_sem2 = (item.psem_slot2 < sem_present.size());
+                    // Downstream vkQueuePresentKHR already owns item.fence — never double-submit it!
+                }
+            } else {
+                pacer_presented_cnt.fetch_add(1u, std::memory_order_relaxed);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(pacer_mu);
+                if (norm_pr < 0 && (pacer_last_err >= 0 || norm_pr == VK_ERROR_DEVICE_LOST)) {
+                    pacer_last_err = norm_pr;
+                }
+                if (record_bad_sem) {
+                    pacer_bad_sem_slots.push_back(item.psem_slot);
+                }
+                if (record_bad_sem2) {
+                    pacer_bad_sem_slots.push_back(item.psem_slot2);
+                }
+                pacer_presenting = false;
+                pacer_active_queue = VK_NULL_HANDLE;
+            }
+            pacer_done_cv.notify_all();
+        }
+    }
+
+    void ensure_pacer_started() {
+        std::lock_guard<std::mutex> lk(pacer_mu);
+        if (pacer_running) return;
+        pacer_stop = false;
+        pacer_flush_now = false;
+        pacer_presenting = false;
+        pacer_active_queue = VK_NULL_HANDLE;
+        pacer_last_err = VK_SUCCESS;
+        pacer_running = true;
+        pacer_thread = std::thread(&SwapchainState::pacer_loop, this);
+    }
+
+    // Waits for queued paced presents to finish (if flush_now=true, wakes immediately without sleeping).
+    // Safe to call from QueueWaitIdle/DeviceWaitIdle/CreateSwapchainKHR (without holding st->mu) when recreate_sems=false!
+    VkResult drain_pacer(bool flush_now, bool recreate_sems = true, VkQueue filter_queue = VK_NULL_HANDLE) {
+        VkResult err = VK_SUCCESS;
+        std::vector<size_t> bad_slots;
+        {
+            std::unique_lock<std::mutex> lk(pacer_mu);
+            auto has_matching = [&]() -> bool {
+                if (filter_queue == VK_NULL_HANDLE) {
+                    return !pacer_queue.empty() || pacer_presenting;
+                }
+                if (pacer_presenting && pacer_active_queue == filter_queue) return true;
+                for (const auto& it : pacer_queue) {
+                    if (it.queue == filter_queue) return true;
+                }
+                return false;
+            };
+            if (pacer_running || has_matching()) {
+                if (has_matching()) {
+                    if (flush_now && !pacer_queue.empty()) {
+                        pacer_flush_now = true;
+                        pacer_cv.notify_all();
+                    }
+                    pacer_done_cv.wait(lk, [&]() { return !has_matching(); });
+                    if (flush_now && pacer_queue.empty()) pacer_flush_now = false;
+                }
+            }
+            err = pacer_last_err;
+            if (recreate_sems) {
+                pacer_last_err = VK_SUCCESS;
+                bad_slots.swap(pacer_bad_sem_slots);
+            }
+        }
+        if (recreate_sems && dev && err != VK_ERROR_DEVICE_LOST) {
+            for (size_t s : bad_slots) {
+                if (s < sem_present.size() && !retire_and_replace_wsi_sem(*dev, sem_present[s])) {
+                    usable = false;
+                }
+            }
+        }
+        return err;
+    }
+
+    void stop_pacer() {
+        std::thread to_join;
+        {
+            std::unique_lock<std::mutex> lk(pacer_mu);
+            if (!pacer_running) return;
+            pacer_flush_now = true;
+            pacer_cv.notify_all();
+            pacer_done_cv.wait(lk, [&]() { return pacer_queue.empty() && !pacer_presenting; });
+            pacer_stop = true;
+            pacer_running = false;
+            to_join = std::move(pacer_thread);
+        }
+        pacer_cv.notify_all();
+        if (to_join.joinable()) to_join.join();
+        {
+            std::lock_guard<std::mutex> lk(pacer_mu);
+            pacer_stop = false;
+            pacer_flush_now = false;
+            pacer_presenting = false;
+            pacer_active_queue = VK_NULL_HANDLE;
+            pacer_queue.clear();
+            pacer_bad_sem_slots.clear();
+            pacer_last_err = VK_SUCCESS;
+        }
     }
 
     void destroy_fg_gpu(bool destroy_sems = true) {
+        stop_pacer();
         stop_feeder();
         if (!dev) return;
         auto& d = *dev;
@@ -2599,6 +3449,11 @@ struct SwapchainState {
                     (void)d.WaitForFences(d.device, 1, &fence_captures[i], VK_TRUE, UINT64_MAX);
                     fg_cap_submitted[i] = false;
                 }
+            }
+            // Wait AND reset sr_fence_caps[0] before freeing sr_to_src_desc_pool & src_imgs[0..2]
+            // so if init_gpu() fails and falls back to present_sr_only(), sr_fence_caps[0] stays unsignaled!
+            if (sr_cap_submitted[0] && sr_fence_caps[0]) {
+                (void)wait_and_reset_fence(d, sr_fence_caps[0], sr_cap_submitted[0]);
             }
         }
         if (destroy_sems) {
@@ -2614,6 +3469,8 @@ struct SwapchainState {
         if (pipeline)      { d.DestroyPipeline(d.device, pipeline, nullptr); pipeline = VK_NULL_HANDLE; }
         if (shader_mod)    { d.DestroyShaderModule(d.device, shader_mod, nullptr); shader_mod = VK_NULL_HANDLE; }
         if (pipe_layout)   { d.DestroyPipelineLayout(d.device, pipe_layout, nullptr); pipe_layout = VK_NULL_HANDLE; }
+        if (fg_down_box_pool) { d.DestroyDescriptorPool(d.device, fg_down_box_pool, nullptr); fg_down_box_pool = VK_NULL_HANDLE; }
+        fg_down_box_sets.clear();
         if (sr_to_src_desc_pool) { d.DestroyDescriptorPool(d.device, sr_to_src_desc_pool, nullptr); sr_to_src_desc_pool = VK_NULL_HANDLE; }
         sr_to_src_desc_sets = {};
         sr_to_src_ready = false;
@@ -2644,9 +3501,11 @@ struct SwapchainState {
     }
 
     void destroy_deferred_sems(DeviceData& d) {
-        for (auto& s : sr_sem_present) if (s) { d.DestroySemaphore(d.device, s, nullptr); s = VK_NULL_HANDLE; }
-        for (auto& s : sem_present)    if (s) { d.DestroySemaphore(d.device, s, nullptr); s = VK_NULL_HANDLE; }
-        for (auto& s : sem_acquire)    if (s) { d.DestroySemaphore(d.device, s, nullptr); s = VK_NULL_HANDLE; }
+        for (auto& s : sr_sem_present)   if (s) { d.DestroySemaphore(d.device, s, nullptr); s = VK_NULL_HANDLE; }
+        for (auto& s : sem_present)      if (s) { d.DestroySemaphore(d.device, s, nullptr); s = VK_NULL_HANDLE; }
+        for (auto& s : sem_acquire)      if (s) { d.DestroySemaphore(d.device, s, nullptr); s = VK_NULL_HANDLE; }
+        for (auto& s : retired_wsi_sems) if (s) { d.DestroySemaphore(d.device, s, nullptr); }
+        retired_wsi_sems.clear();
     }
 
     void sync_touch_scale(bool active_sr) {
@@ -2665,6 +3524,7 @@ struct SwapchainState {
     }
 
     void destroy_gpu(bool defer_wsi_sems = false) {
+        stop_pacer();
         stop_feeder();
         if (!dev) return;
         auto& d = *dev;
@@ -2674,6 +3534,8 @@ struct SwapchainState {
         }
         if (gpu_init_attempted) destroy_fg_gpu(!defer_wsi_sems);
         if (sr_init_attempted) destroy_sr_gpu(!defer_wsi_sems);
+        if (!defer_wsi_sems) destroy_deferred_sems(d);
+        destroy_downbox_pipeline();
         for (auto& img : lr_imgs) img.destroy(d);
         lr_imgs.clear();
         virtual_sr = false;
@@ -2727,12 +3589,16 @@ struct SwapchainState {
             if (out_wait_sems_consumed) *out_wait_sems_consumed = true;
         };
         auto passthrough_orig = [&](bool force_recreate) -> VkResult {
-            VkResult raw = d.QueuePresentKHR(queue, orig_info);
+            VkResult raw = d.locked_queue_present(queue, orig_info);
             VkResult norm = is_synthetic_virtual_sr_mismatch(raw) ? VK_SUCCESS : raw;
             if (norm >= 0) mark_wait_consumed();
             return filter_wsi_result(norm, force_recreate, orig_info->pNext);
         };
+        if (has_dynamic_present_mode_pnext(orig_info->pNext)) {
+            game_used_dynamic_present_mode = true;
+        }
         if (!usable || ((virtual_sr || sc_fg_ready) && image_idx >= sc_images.size())) {
+            (void)drain_pacer(/*flush_now=*/true);
             if (virtual_sr) {
                 // Never present UNDEFINED sc_images directly when virtual_sr swapchain is unusable
                 if (signal_present_fences(d, queue, orig_info, false, false)) mark_wait_consumed();
@@ -2741,15 +3607,18 @@ struct SwapchainState {
             return passthrough_orig(false);
         }
 
-        // Poll config live (every frame: ~200ns stat())
-        bool cfg_changed = cfg_watch.poll_reload();
+        // Poll config live (throttled to 150ms so steady-state frames avoid per-frame stat() syscalls)
+        bool cfg_changed = cfg_watch.poll_reload_throttled(150);
         if (cfg_changed) {
             live_recreate_sent = false;
+            recreate_retry_frames = 0;
+            recreate_retry_count = 0;
         }
         const allyfg::Config cfg = cfg_watch.get();
 
-        // Update FPS counters
+        // Update FPS counters (including frames presented by the paced presenter thread)
         fps_real_cnt++;
+        fps_out_cnt += pacer_presented_cnt.exchange(0u, std::memory_order_relaxed);
         auto now = Clock::now();
         double dt = std::chrono::duration<double>(now - fps_t0).count();
         if (dt >= 0.5) {
@@ -2766,10 +3635,12 @@ struct SwapchainState {
         if (sr_deferred_non_bypass && !sr_bypass_ready && cfg.upscale_enabled && !d.is_sr_nonbypass_cooldown(surface)) {
             if (!gamescope_x11_surface || probe_gamescope_bypass_throttled()) {
                 sr_bypass_ready = true;
+                live_recreate_sent = false;
+                recreate_retry_frames = 0;
             }
         }
 
-        // Check if live Upscaling or FrameGen toggle requires a clean swapchain recreate
+        // Check if live Upscaling, FrameGen, or PresentMode toggle requires a clean swapchain recreate
         const VkExtent2D desired_hr = cfg.upscale_enabled
             ? compute_upscale_target(lr_extent, cfg.upscale_target, max_image_extent)
             : lr_extent;
@@ -2779,21 +3650,33 @@ struct SwapchainState {
         const bool need_sr_recreate = (want_virtual != virtual_sr)
             || (virtual_sr && (desired_hr.width != extent.width || desired_hr.height != extent.height))
             || force_recreate_nonbypass.load(std::memory_order_acquire);
+        const VkExtent2D eff_ext = want_virtual ? desired_hr : lr_extent;
         const bool need_fg_recreate = cfg.enabled && !sc_fg_ready && !fg_create_failed
-            && (std::max(lr_extent.width, desired_hr.width) >= allyfg::MAX_ENC_W
-             && std::max(lr_extent.height, desired_hr.height) >= allyfg::MAX_ENC_H)
+            && (eff_ext.width >= allyfg::MAX_ENC_W && eff_ext.height >= allyfg::MAX_ENC_H)
             && d.queue_family_supports_graphics_compute(qf);
-        const bool need_recreate = !live_recreate_sent && (need_sr_recreate || need_fg_recreate);
+        const bool need_pm_recreate = (sc_fg_ready && fifo_mode_allowed && cfg.present_mode != prev_present_mode)
+            || (!cfg.enabled && sc_forced_fifo && orig_present_mode != VK_PRESENT_MODE_FIFO_KHR);
+        const bool want_recreate_any = need_sr_recreate || need_fg_recreate || need_pm_recreate;
+        if (live_recreate_sent && want_recreate_any && recreate_retry_count < 3u) {
+            // Bounded retry if an engine ignored a single VK_SUBOPTIMAL_KHR (never loops back-to-back)
+            if (++recreate_retry_frames >= 180u) {
+                live_recreate_sent = false;
+                recreate_retry_frames = 0;
+                recreate_retry_count++;
+            }
+        }
+        const bool need_recreate = !live_recreate_sent && want_recreate_any;
         if (need_recreate) {
             live_recreate_sent = true;
-            std::fprintf(stderr, "[ally-fg-vk] Requesting swapchain recreate (sr=%s fg=%s %ux%u -> %ux%u deferred_nb=%d force_nb=%d)\n",
+            std::fprintf(stderr, "[ally-fg-vk] Requesting swapchain recreate (sr=%s fg=%s pm=%d %ux%u -> %ux%u deferred_nb=%d force_nb=%d)\n",
                          want_virtual ? "ON" : "OFF", cfg.enabled ? "ON" : "OFF",
+                         static_cast<int>(cfg.present_mode),
                          lr_extent.width, lr_extent.height, desired_hr.width, desired_hr.height,
                          sr_deferred_non_bypass ? 1 : 0,
                          force_recreate_nonbypass.load(std::memory_order_relaxed) ? 1 : 0);
         }
 
-        // Helper: submit SR compute upscale (with optional XDNA-TSR-1.5x NPU residual in async or sync mode) and present
+        // Helper: submit SR compute upscale (with optional NPU residual in 1-frame async or sync mode) and present
         auto present_sr_only = [&]() -> VkResult {
             if (!init_sr_gpu(qf)) {
                 fps_out_cnt++;
@@ -2810,61 +3693,66 @@ struct SwapchainState {
             if (!wait_and_reset_fence_ref(d, sr_fences[image_idx], sr_fence_submitted, image_idx)) {
                 return VK_ERROR_DEVICE_LOST;
             }
-            // Also wait on the immediately preceding SR compute pass before overwriting the shared
-            // sr_res_buf SSBO or sr_lr_ring[curr_r] (0.38ms shader finished ~16ms ago -> <5us wait, ZERO tearing!).
-            if (sr_last_img_idx < sr_fences.size()) {
-                if (!wait_and_reset_fence_ref(d, sr_fences[sr_last_img_idx], sr_fence_submitted, sr_last_img_idx)) {
-                    return VK_ERROR_DEVICE_LOST;
-                }
-            }
 
-            const bool srgb_sc = is_srgb_format(sc_format) || (sc_format == VK_FORMAT_R16G16B16A16_SFLOAT);
+            const bool sc_is_srgb  = is_srgb_format(sc_format);
+            const bool sc_is_scrgb = (sc_format == VK_FORMAT_R16G16B16A16_SFLOAT);
             bool has_npu_res = false;
             bool use_ring_prev = false;
             bool consumed_wait_sems = false;
+            bool pending_sr_feeder = false;
+            AsyncNpuJob sr_job{};
             size_t ring_prev_idx = 0;
+            size_t active_rb = 0;
 
-            const bool has_sr_for_res = ipc && ipc->ensure_connected()
-                                      && (sr_is_1440p ? ipc->has_omni_1440p_model()
-                                                      : (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_tsr_model()));
-            const size_t sr_copy_bytes = sr_is_1440p ? allyfg::SR1440_OUT_BYTES : allyfg::SR_OUT_BYTES;
-            if (virtual_sr && x11_display_num >= 1u && ipc && ipc->ensure_connected() && !ipc->has_sr_in_flight() && !ipc->has_in_flight()) {
-                sync_touch_scale(true);
+            const bool sr_feeder_busy = is_feeder_busy();
+            if (!sr_feeder_busy) {
+                if (ipc) (void)ipc->ensure_connected();
+                refresh_ipc_snapshot();
+                if (virtual_sr && x11_display_num >= 1u && ipc && ipc->is_connected()
+                    && !ipc->has_sr_in_flight() && !ipc->has_in_flight()) {
+                    sync_touch_scale(true);
+                }
             }
+            const bool has_sr_for_res = ipc_cached_connected
+                && (sr_is_1440p ? ((ipc_cached_caps & allyfg::CAP_SR_OMNI_1440P) != 0u)
+                                : (sr_is_2x ? ((ipc_cached_caps & allyfg::CAP_SR_OMNI_2X) != 0u)
+                                            : (((ipc_cached_caps & allyfg::CAP_SR_OMNI) != 0u)
+                                               || ((ipc_cached_caps & allyfg::CAP_SR_TSR) != 0u))));
+            const size_t sr_copy_bytes = sr_is_1440p ? allyfg::SR1440_OUT_BYTES : allyfg::SR_OUT_BYTES;
             const bool want_npu_sr = cfg.upscale_npu && sr_npu_cap_ready && !need_recreate && has_sr_for_res;
-            if (want_npu_sr && ipc->connect_epoch() != last_ipc_epoch) {
-                last_ipc_epoch = ipc->connect_epoch();
-                (void)drain_sr_caps();
+            if (want_npu_sr && ipc_cached_epoch != last_ipc_epoch) {
+                if (!drain_sr_caps()) return VK_ERROR_DEVICE_LOST;
+                last_ipc_epoch = ipc_cached_epoch;
                 frame_seq = 0;
                 has_prev_frame = false;
             }
 
             if (want_npu_sr && cfg.async_npu) {
-                // Zero-drain double-buffered async 720p readback ring:
-                //   * Submit frame sk's LR capture to GPU WITHOUT WaitForFences (zero GPU queue drain!).
-                //   * Collect frame sk-2's already-finished NPU residual -> sr_res_buf (0ms NPU wait).
-                //   * Retire frame sk-1's already-finished capture fence (<1us) -> fire NPU(sk-1) async.
-                //   * Shade sr_lr_ring[(sk-2)%3] + sr_res_buf while GPU renders frame sk & CPU prepares sk+1!
+                // Zero-drain 1-frame-lag async SR via background feeder_thread + double-buffered sr_res_bufs[2]:
+                //   1. Submit frame sk's box-downscale capture + LR ring copy immediately (NO WaitForFences!).
+                //   2. Collect frame sk-1's already-finished NPU residual from feeder_thread -> sr_res_bufs[rb].
+                //   3. Shade sr_lr_ring[(sk-1)%3] + sr_res_bufs[rb] (zero sr_last_img_idx drain!).
+                //   4. Present and kick feeder_thread(sk) so NPU(sk) runs in parallel with game render(sk+1)!
                 if (!sr_was_async) {
                     if (!drain_sr_caps()) return VK_ERROR_DEVICE_LOST;
-                    if (ipc->has_sr_in_flight()) {
+                    if (ipc && ipc->has_sr_in_flight()) {
                         (void)ipc->send_sr_reset(est_real_fps, est_out_fps, false);
                     }
                     sr_was_async = true;
                 }
                 const uint64_t sk = sr_frame_seq;
-                const size_t cap_cur  = static_cast<size_t>(sk % 2);
-                const size_t cap_prev = static_cast<size_t>((sk + 1) % 2);
-                const size_t lr_cur   = static_cast<size_t>(sk % 3);
-                const size_t lr_disp  = (sk >= 2) ? static_cast<size_t>((sk - 2) % 3) : 0u;
+                const size_t cap_cur = static_cast<size_t>(sk % 2);
+                const size_t lr_cur  = static_cast<size_t>(sk % 3);
+                const size_t lr_disp = (sk >= 1) ? static_cast<size_t>((sk - 1) % 3) : lr_cur;
+                const uint32_t curr_sr_slot = static_cast<uint32_t>(sk % allyfg::SHM_SLOTS);
+                active_rb = static_cast<size_t>(sk & 1u);
 
-                // Defensive wait if cap_cur slot wasn't already retired on the previous frame
+                // Wait on cap_cur only if it wasn't already retired by sk-1's collect_feeder
                 if (!wait_and_reset_fence(d, sr_fence_caps[cap_cur], sr_cap_submitted[cap_cur])) {
                     return VK_ERROR_DEVICE_LOST;
                 }
 
-                // Step 1: Queue frame sk's LR capture (1280x720 -> sr_cap_imgs[cap_cur] -> sr_in_stages[cap_cur] + sr_lr_ring[lr_cur])
-                //         WITHOUT waiting on sr_fence_caps[cap_cur] so the Radeon GPU pipeline never drains!
+                // Step 1: Queue frame sk's anti-aliased 4x4 box-downscale capture + LR ring copy
                 VkCommandBuffer cap_cb = sr_cmd_caps[cap_cur];
                 d.ResetCommandBuffer(cap_cb, 0);
                 VkCommandBufferBeginInfo cap_bi{};
@@ -2874,49 +3762,54 @@ struct SwapchainState {
 
                 VkImageMemoryBarrier bc_in[3] = {
                     mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
-                               VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                    mk_barrier(sr_cap_imgs[cap_cur].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                               VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                    mk_barrier(sr_cap_imgs[cap_cur].image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
                     mk_barrier(sr_lr_ring[lr_cur].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
                 };
-                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      0, 0, nullptr, 0, nullptr, 3u, bc_in);
+
+                record_downscale_box(cap_cb, sr_cap_box_sets[image_idx][cap_cur],
+                                     lr_extent.width, lr_extent.height, sr_cap_w, sr_cap_h);
+
+                VkImageMemoryBarrier bc_mid[2] = {
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(sr_cap_imgs[cap_cur].image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                };
+                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 2u, bc_mid);
 
                 VkImageBlit lr_blit{};
                 lr_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 lr_blit.srcOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
                 lr_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 lr_blit.dstOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
-                VkImageBlit cap_blit = lr_blit;
-                cap_blit.dstOffsets[1] = {static_cast<int32_t>(sr_cap_w), static_cast<int32_t>(sr_cap_h), 1};
-                const VkFilter cap_flt = (lr_extent.width == sr_cap_w && lr_extent.height == sr_cap_h)
-                                       ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-                d.CmdBlitImage(cap_cb, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               sr_cap_imgs[cap_cur].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               1, &cap_blit, cap_flt);
                 d.CmdBlitImage(cap_cb, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                sr_lr_ring[lr_cur].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                1, &lr_blit, VK_FILTER_NEAREST);
-
-                VkImageMemoryBarrier bc_mid[3] = {
-                    mk_barrier(sr_cap_imgs[cap_cur].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-                    mk_barrier(sr_lr_ring[lr_cur].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                };
-                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                     0, 0, nullptr, 0, nullptr, 3u, bc_mid);
 
                 VkBufferImageCopy sbic{};
                 sbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 sbic.imageExtent = {sr_cap_w, sr_cap_h, 1};
                 d.CmdCopyImageToBuffer(cap_cb, sr_cap_imgs[cap_cur].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        sr_in_stages[cap_cur].buf, 1, &sbic);
+
+                VkImageMemoryBarrier bc_out[2] = {
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_TRANSFER_READ_BIT, 0,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+                    mk_barrier(sr_lr_ring[lr_cur].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                };
+                VkBufferMemoryBarrier bb_out = mk_buf_readback_barrier(sr_in_stages[cap_cur].buf, sr_cap_bytes);
+                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 0, nullptr, 1u, &bb_out, 2u, bc_out);
                 d.EndCommandBuffer(cap_cb);
 
                 std::vector<VkPipelineStageFlags> cap_w(orig_info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -2927,64 +3820,71 @@ struct SwapchainState {
                 sub_cap.pWaitDstStageMask = cap_w.data();
                 sub_cap.commandBufferCount = 1;
                 sub_cap.pCommandBuffers = &cap_cb;
-                if (d.QueueSubmit(queue, 1, &sub_cap, sr_fence_caps[cap_cur]) == VK_SUCCESS) {
+                if (d.locked_queue_submit(queue, 1, &sub_cap, sr_fence_caps[cap_cur]) == VK_SUCCESS) {
                     consumed_wait_sems = true;
                     mark_wait_consumed();
                     sr_cap_submitted[cap_cur] = true;
                     use_ring_prev = true;
                     ring_prev_idx = lr_disp;
 
-                    auto* shm = ipc->shm();
-                    if (shm) {
-                        // Step 2: Collect frame sk-2's NPU residual (already finished while GPU rendered sk-1)
-                        if (sk >= 2 && ipc->has_sr_in_flight()) {
-                            allyfg::IpcResp resp{};
-                            uint32_t ps = ipc->sr_in_flight_slot();
-                            if (ipc->wait_resp(resp, 350)) {
-                                shm = ipc->shm();
-                                if (shm) {
-                                    const auto& prev_s = shm->sr_slots[ps];
-                                    if (prev_s.ready && prev_s.status == 0) {
-                                        std::memcpy(sr_res_buf.mapped, prev_s.out_res_i8, sr_copy_bytes);
-                                        has_npu_res = true;
-                                        if (prev_s.npu_ms > 0.0f) {
-                                            est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? prev_s.npu_ms : (est_sr_npu_ms * 0.85f + prev_s.npu_ms * 0.15f);
-                                        }
-                                    }
+                    // Step 2: Collect frame sk-1's finished NPU residual from feeder_thread
+                    bool f_got = false, f_ok = false;
+                    uint32_t f_slot = 0;
+                    if (!collect_feeder(f_got, f_ok, f_slot)) {
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    if (virtual_sr && x11_display_num >= 1u && ipc && ipc->is_connected()
+                        && (!touch_scale_sent || touch_scale_epoch != ipc->connect_epoch())
+                        && !ipc->has_sr_in_flight() && !ipc->has_in_flight()) {
+                        sync_touch_scale(true);
+                    }
+                    auto* shm = ipc ? ipc->shm() : nullptr;
+                    if (sk >= 1 && f_got && f_ok && shm && f_slot < allyfg::SHM_SLOTS) {
+                        const auto& prev_s = shm->sr_slots[f_slot];
+                        if (prev_s.ready && prev_s.status == 0) {
+                            // Wait ONLY on the 2-frames-old pass that last read sr_res_bufs[active_rb] (never sr_last_img_idx!)
+                            if (sr_res_last_img[active_rb] < sr_fences.size()) {
+                                if (!wait_and_reset_fence_ref(d, sr_fences[sr_res_last_img[active_rb]],
+                                                              sr_fence_submitted, sr_res_last_img[active_rb])) {
+                                    return VK_ERROR_DEVICE_LOST;
                                 }
                             }
-                        }
-                        // Step 3: Retire frame sk-1's already-finished capture fence (<1us) and fire NPU(sk-1) async
-                        if (sk >= 1 && sr_cap_submitted[cap_prev]) {
-                            if (!wait_and_reset_fence(d, sr_fence_caps[cap_prev], sr_cap_submitted[cap_prev])) {
-                                return VK_ERROR_DEVICE_LOST;
-                            }
-
-                            shm = ipc->shm();
-                            if (shm) {
-                                const uint64_t fire_sk = sk - 1;
-                                const uint32_t fire_slot = static_cast<uint32_t>(fire_sk % allyfg::SHM_SLOTS);
-                                auto& slot = shm->sr_slots[fire_slot];
-                                slot.seq = fire_sk + 1;
-                                slot.gen = gen_id;
-                                slot.flags = sr_is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u; // sr_cap_imgs is RGBA8
-                                slot.in_w = sr_cap_w;
-                                slot.in_h = sr_cap_h;
-                                std::memcpy(slot.in_pixels, sr_in_stages[cap_prev].mapped, sr_cap_bytes);
-
-                                allyfg::IpcReq req{allyfg::OP_SR_PROCESS, fire_slot, est_real_fps, est_out_fps, 1u, 1u};
-                                (void)ipc->send_req(req, sr_is_2x, sr_is_1440p);
+                            std::memcpy(sr_res_bufs[active_rb].mapped, prev_s.out_res_i8, sr_copy_bytes);
+                            has_npu_res = true;
+                            const uint32_t lm_now = __atomic_load_n(&shm->loaded_models, __ATOMIC_ACQUIRE);
+                            sr_using_omni = sr_is_1440p || sr_is_2x || ((lm_now & allyfg::LOADED_OMNI) != 0u);
+                            if (prev_s.npu_ms > 0.0f) {
+                                est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? prev_s.npu_ms : (est_sr_npu_ms * 0.85f + prev_s.npu_ms * 0.15f);
                             }
                         }
+                    }
+
+                    // Prepare background feeder job for frame sk (kicked after present!)
+                    if (ipc->shm()) {
+                        sr_job.is_sr_only = true;
+                        sr_job.is_sr_fg = false;
+                        sr_job.is_2x = sr_is_2x;
+                        sr_job.is_1440p = sr_is_1440p;
+                        sr_job.cap_idx = static_cast<uint32_t>(cap_cur);
+                        sr_job.shm_slot = curr_sr_slot;
+                        sr_job.seq = sk + 1;
+                        sr_job.gen = gen_id;
+                        sr_job.sr_cap_w = sr_cap_w;
+                        sr_job.sr_cap_h = sr_cap_h;
+                        sr_job.sr_cap_bytes = sr_cap_bytes;
+                        sr_job.req = allyfg::IpcReq{allyfg::OP_SR_PROCESS, curr_sr_slot, est_real_fps, est_out_fps, 1u, 1u};
+                        sr_job.cap_fence = sr_fence_caps[cap_cur];
+                        sr_job.sr_src = sr_in_stages[cap_cur].mapped;
+                        pending_sr_feeder = true;
                     }
                     sr_frame_seq++;
                 }
             } else if (want_npu_sr) {
-                // Sync low-latency path (!cfg.async_npu): capture frame sk -> wait -> sync OP_SR_PROCESS
-                if (sr_was_async) {
+                // Sync low-latency path (!cfg.async_npu): box-downscale capture -> wait -> sync OP_SR_PROCESS
+                if (sr_was_async || is_feeder_busy()) {
                     if (!drain_sr_caps()) return VK_ERROR_DEVICE_LOST;
                 }
-                if (ipc->has_sr_in_flight()) {
+                if (ipc && ipc->has_sr_in_flight()) {
                     allyfg::IpcResp dummy{};
                     (void)ipc->wait_resp(dummy, 350);
                 }
@@ -2993,6 +3893,7 @@ struct SwapchainState {
                 }
                 const uint64_t sk = sr_frame_seq;
                 const uint32_t curr_sr_slot = static_cast<uint32_t>(sk % allyfg::SHM_SLOTS);
+                active_rb = static_cast<size_t>(sk & 1u);
 
                 VkCommandBuffer cap_cb = sr_cmd_caps[0];
                 d.ResetCommandBuffer(cap_cb, 0);
@@ -3003,32 +3904,24 @@ struct SwapchainState {
 
                 VkImageMemoryBarrier bc_in[2] = {
                     mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
-                               VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                    mk_barrier(sr_cap_imgs[0].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                               VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                    mk_barrier(sr_cap_imgs[0].image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
                 };
-                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      0, 0, nullptr, 0, nullptr, 2u, bc_in);
 
-                VkImageBlit cap_blit{};
-                cap_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                cap_blit.srcOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
-                cap_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                cap_blit.dstOffsets[1] = {static_cast<int32_t>(sr_cap_w), static_cast<int32_t>(sr_cap_h), 1};
-                const VkFilter cap_flt = (lr_extent.width == sr_cap_w && lr_extent.height == sr_cap_h)
-                                       ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-                d.CmdBlitImage(cap_cb, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               sr_cap_imgs[0].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               1, &cap_blit, cap_flt);
+                record_downscale_box(cap_cb, sr_cap_box_sets[image_idx][0],
+                                     lr_extent.width, lr_extent.height, sr_cap_w, sr_cap_h);
 
                 VkImageMemoryBarrier bc_mid[2] = {
-                    mk_barrier(sr_cap_imgs[0].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+                    mk_barrier(sr_cap_imgs[0].image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, 0,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
                 };
-                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                      0, 0, nullptr, 0, nullptr, 2u, bc_mid);
 
@@ -3037,6 +3930,10 @@ struct SwapchainState {
                 sbic.imageExtent = {sr_cap_w, sr_cap_h, 1};
                 d.CmdCopyImageToBuffer(cap_cb, sr_cap_imgs[0].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        sr_in_stages[0].buf, 1, &sbic);
+
+                VkBufferMemoryBarrier bb_out = mk_buf_readback_barrier(sr_in_stages[0].buf, sr_cap_bytes);
+                d.CmdPipelineBarrier(cap_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 0, nullptr, 1u, &bb_out, 0, nullptr);
                 d.EndCommandBuffer(cap_cb);
 
                 std::vector<VkPipelineStageFlags> cap_w(orig_info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -3047,7 +3944,7 @@ struct SwapchainState {
                 sub_cap.pWaitDstStageMask = cap_w.data();
                 sub_cap.commandBufferCount = 1;
                 sub_cap.pCommandBuffers = &cap_cb;
-                if (d.QueueSubmit(queue, 1, &sub_cap, sr_fence_caps[0]) == VK_SUCCESS) {
+                if (d.locked_queue_submit(queue, 1, &sub_cap, sr_fence_caps[0]) == VK_SUCCESS) {
                     consumed_wait_sems = true;
                     mark_wait_consumed();
                     sr_cap_submitted[0] = true;
@@ -3060,7 +3957,7 @@ struct SwapchainState {
                         auto& slot = shm->sr_slots[curr_sr_slot];
                         slot.seq = sk + 1;
                         slot.gen = gen_id;
-                        slot.flags = sr_is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u; // sr_cap_imgs is RGBA8
+                        slot.flags = sr_is_1440p ? allyfg::FLAG_SR_TARGET_1440P : 0u;
                         slot.in_w = sr_cap_w;
                         slot.in_h = sr_cap_h;
                         std::memcpy(slot.in_pixels, sr_in_stages[0].mapped, sr_cap_bytes);
@@ -3073,8 +3970,16 @@ struct SwapchainState {
                                 if (shm) {
                                     const auto& cur_s = shm->sr_slots[curr_sr_slot];
                                     if (cur_s.ready && cur_s.status == 0) {
-                                        std::memcpy(sr_res_buf.mapped, cur_s.out_res_i8, sr_copy_bytes);
+                                        if (sr_res_last_img[active_rb] < sr_fences.size()) {
+                                            if (!wait_and_reset_fence_ref(d, sr_fences[sr_res_last_img[active_rb]],
+                                                                          sr_fence_submitted, sr_res_last_img[active_rb])) {
+                                                return VK_ERROR_DEVICE_LOST;
+                                            }
+                                        }
+                                        std::memcpy(sr_res_bufs[active_rb].mapped, cur_s.out_res_i8, sr_copy_bytes);
                                         has_npu_res = true;
+                                        const uint32_t lm_now = __atomic_load_n(&shm->loaded_models, __ATOMIC_ACQUIRE);
+                                        sr_using_omni = sr_is_1440p || sr_is_2x || ((lm_now & allyfg::LOADED_OMNI) != 0u);
                                         if (cur_s.npu_ms > 0.0f) {
                                             est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? cur_s.npu_ms : (est_sr_npu_ms * 0.85f + cur_s.npu_ms * 0.15f);
                                         }
@@ -3086,7 +3991,7 @@ struct SwapchainState {
                     }
                 }
             } else {
-                if (sr_cap_submitted[0] || sr_cap_submitted[1] || sr_was_async) {
+                if (sr_cap_submitted[0] || sr_cap_submitted[1] || sr_was_async || is_feeder_busy()) {
                     if (!drain_sr_caps()) return VK_ERROR_DEVICE_LOST;
                 }
                 if (ipc && (ipc->has_sr_in_flight() || prev_want_npu_sr)) {
@@ -3097,6 +4002,10 @@ struct SwapchainState {
             prev_want_npu_sr = want_npu_sr;
 
             sr_using_npu = has_npu_res;
+            if (!has_npu_res) {
+                sr_using_omni = false;
+                est_sr_npu_ms = 0.0f;
+            }
             write_layer_stats(cfg, virtual_sr, false);
 
             VkCommandBuffer cb = sr_cmd_bufs[image_idx];
@@ -3106,33 +4015,37 @@ struct SwapchainState {
             cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             d.BeginCommandBuffer(cb, &cbi);
 
+            // Serialize sr_out_img write after previous frame's TRANSFER_READ on the same queue (zero CPU fence drain!)
             if (use_ring_prev) {
                 VkImageMemoryBarrier b_in = mk_barrier(
-                    sr_out_img.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                    sr_out_img.image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-                d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &b_in);
             } else {
                 VkImageMemoryBarrier b_in[2] = {
                     mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
                                VK_ACCESS_SHADER_READ_BIT,
                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                    mk_barrier(sr_out_img.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                    mk_barrier(sr_out_img.image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
                 };
                 d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      0, 0, nullptr, 0, nullptr, 2, b_in);
             }
 
-            VkDescriptorSet active_set = use_ring_prev ? sr_ring_desc_sets[ring_prev_idx] : sr_desc_sets[image_idx];
+            VkDescriptorSet active_set = use_ring_prev ? sr_ring_desc_sets[active_rb][ring_prev_idx]
+                                                       : sr_desc_sets[active_rb][image_idx];
+            const bool using_unorm = use_ring_prev ? sr_ring_has_unorm : sr_lr_has_unorm;
             d.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipeline);
             d.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipe_layout, 0, 1, &active_set, 0, nullptr);
             uint32_t sr_flags = (cfg.split_screen ? 1u : 0u)
-                              | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u)
+                              | (sc_is_scrgb ? 2u : 0u)
                               | (has_npu_res ? 4u : 0u)
-                              | (srgb_sc ? 8u : 0u)
+                              | (sc_is_srgb ? 8u : 0u)
                               | ((has_npu_res && sr_is_2x) ? 16u : 0u)
-                              | ((has_npu_res && sr_is_1440p) ? 32u : 0u);
+                              | ((has_npu_res && sr_is_1440p) ? 32u : 0u)
+                              | ((sc_is_srgb && !using_unorm) ? 64u : 0u);
             SrPushConstants spc{
                 static_cast<float>(lr_extent.width),
                 static_cast<float>(lr_extent.height),
@@ -3142,7 +4055,7 @@ struct SwapchainState {
                 sr_flags,
             };
             d.CmdPushConstants(cb, sr_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
-            d.CmdDispatch(cb, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);
+            d.CmdDispatch(cb, (extent.width + 63u) / 64u, (extent.height + 3u) / 4u, 1u);
 
             if (use_ring_prev) {
                 VkImageMemoryBarrier b_mid[2] = {
@@ -3159,7 +4072,7 @@ struct SwapchainState {
                                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
                     mk_barrier(sc_images[image_idx], 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, 0,
                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
                 };
                 d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -3177,7 +4090,7 @@ struct SwapchainState {
                            1, &hr_blit, VK_FILTER_NEAREST);
 
             VkImageMemoryBarrier b_out = mk_barrier(
-                sc_images[image_idx], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                sc_images[image_idx], VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
             d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &b_out);
@@ -3196,7 +4109,7 @@ struct SwapchainState {
             sub.pCommandBuffers = &cb;
             sub.signalSemaphoreCount = 1;
             sub.pSignalSemaphores = &psem;
-            VkResult sub_res = d.QueueSubmit(queue, 1, &sub, sr_fences[image_idx]);
+            VkResult sub_res = d.locked_queue_submit(queue, 1, &sub, sr_fences[image_idx]);
             if (sub_res != VK_SUCCESS) {
                 if (virtual_sr) {
                     if (sub_res != VK_ERROR_DEVICE_LOST) {
@@ -3210,13 +4123,14 @@ struct SwapchainState {
                     VkPresentInfoKHR pi = *orig_info;
                     pi.waitSemaphoreCount = 0;
                     pi.pWaitSemaphores = nullptr;
-                    return filter_wsi_result(d.QueuePresentKHR(queue, &pi), need_recreate, orig_info->pNext);
+                    return filter_wsi_result(d.locked_queue_present(queue, &pi), need_recreate, orig_info->pNext);
                 }
                 return passthrough_orig(need_recreate);
             }
             if (!consumed_wait_sems) mark_wait_consumed();
             sr_fence_submitted[image_idx] = true;
             sr_last_img_idx = image_idx;
+            sr_res_last_img[active_rb] = image_idx;
 
             PresentPNextPatcher sr_pnext;
             VkPresentInfoKHR pi{};
@@ -3227,23 +4141,37 @@ struct SwapchainState {
             pi.swapchainCount = 1;
             pi.pSwapchains = &swapchain;
             pi.pImageIndices = &image_idx;
-            VkResult raw_pr = d.QueuePresentKHR(queue, &pi);
+            VkResult raw_pr = d.locked_queue_present(queue, &pi);
             VkResult norm_pr = is_synthetic_virtual_sr_mismatch(raw_pr) ? VK_SUCCESS : raw_pr;
             if (norm_pr < 0 && norm_pr != VK_ERROR_DEVICE_LOST) {
-                d.QueueWaitIdle(queue);
-                if (!recreate_semaphore(d, sr_sem_present[sr_psem_slot])) usable = false;
-                (void)signal_present_fences(d, queue, orig_info, true, true);
+                (void)d.locked_queue_wait_idle(queue);
+                // Retire (do not destroy) the WSI wait semaphore until after vkDestroySwapchainKHR,
+                // and do NOT double-submit orig_info present fences (downstream WSI already owns them!).
+                if (!retire_and_replace_wsi_sem(d, sr_sem_present[sr_psem_slot])) usable = false;
             }
             VkResult pr = filter_wsi_result(norm_pr, need_recreate, orig_info->pNext);
             if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
                 fps_out_cnt++;
+                if (pending_sr_feeder) {
+                    ensure_feeder_started();
+                    {
+                        std::lock_guard<std::mutex> lk(feeder_mu);
+                        feeder_job = sr_job;
+                        feeder_has_job = true;
+                        feeder_has_result = false;
+                    }
+                    feeder_cv.notify_one();
+                }
             }
             return pr;
         };
 
-        // FrameGen OFF, swapchain created passively without FG flags, or pending recreate:
-        // avoid allocating FG buffers on a passive or dying swapchain.
-        if (!cfg.enabled || !sc_fg_ready || need_recreate) {
+        // FrameGen OFF, swapchain created passively without FG flags, FG unusable / failed init, or pending recreate:
+        // avoid allocating FG buffers or consuming present_sr_only()'s async NPU SR results before falling back.
+        if (!cfg.enabled || !sc_fg_ready || !fg_usable
+            || (gpu_init_attempted && (!gpu_ready || fg_queue_family != qf))
+            || need_recreate) {
+            (void)drain_pacer(/*flush_now=*/true);
             if (prev_enabled) {
                 if (!drain_feeder_and_caps()) {
                     return VK_ERROR_DEVICE_LOST;
@@ -3266,75 +4194,136 @@ struct SwapchainState {
                 sr_frame_seq = 0;
                 sr_was_async = false;
                 prev_enabled = false;
+                prev_want_npu_sr_fg = false;
             }
             if (virtual_sr) {
                 return present_sr_only();
             }
             sr_using_npu = false;
+            sr_using_omni = false;
+            est_sr_npu_ms = 0.0f;
             write_layer_stats(cfg, false, false);
             fps_out_cnt++;
             return passthrough_orig(need_recreate);
         }
 
-        // Collect any previous frame's zero-drain background NPU feeder job BEFORE touching ipc/shm!
+        // Fast steady-state check: when already initialized and no mode transition is pending,
+        // we can defer collect_feeder() until AFTER submitting cmd_cap(k) (native FG / non-NPU SR)
+        // so the GPU never waits behind remaining NPU time, OR in Virtual SR+FG async mode we can
+        // submit up_cb(k-1) + cmd_interp(k-2,k-1) + cmd_real(k-1) BEFORE cmd_cap(k) so frame k-1
+        // never waits behind frame k's heavy 3D render!
+        // IMPORTANT: never dereference ipc / shm before collect_feeder() while feeder_thread is busy!
         bool feeder_got_res = false;
         bool feeder_res_ok = false;
         uint32_t feeder_res_slot = 0;
-        if (!collect_feeder(feeder_got_res, feeder_res_ok, feeder_res_slot)) {
-            return VK_ERROR_DEVICE_LOST;
-        }
+        bool feeder_collected = false;
 
-        // Lazy init GPU + SR (if virtual_sr) + NPU daemon connection
-        if (!fg_usable || (virtual_sr && !init_sr_gpu(qf)) || !init_gpu(qf) || !ipc->ensure_connected()) {
-            (void)drain_feeder_and_caps();
-            if (ipc && (ipc->has_in_flight() || ipc->has_sr_in_flight())) {
-                allyfg::IpcResp dummy{};
-                (void)ipc->wait_resp(dummy, 350);
-            }
-            frame_seq = 0;
-            has_prev_frame = false;
-            if (virtual_sr) return present_sr_only();
-            sr_using_npu = false;
-            write_layer_stats(cfg, false, false);
-            fps_out_cnt++;
-            return passthrough_orig(need_recreate);
+        if (!is_feeder_busy()) {
+            refresh_ipc_snapshot();
         }
-        if (ipc->connect_epoch() != last_ipc_epoch) {
-            if (!drain_feeder_and_caps()) return VK_ERROR_DEVICE_LOST;
-            feeder_got_res = false;
-            last_ipc_epoch = ipc->connect_epoch();
-            frame_seq = 0;
-            has_prev_frame = false;
-        }
+        auto compute_sr_fg_caps = [&]() {
+            const bool no_conc = (ipc_cached_loaded & allyfg::LOADED_NO_CONCURRENT_SR_VFI) != 0u;
+            const bool fused   = sr_is_1440p ? ((ipc_cached_caps & allyfg::CAP_SR_OMNI_1440P) != 0u)
+                                             : (sr_is_2x ? ((ipc_cached_caps & allyfg::CAP_SR_OMNI_2X) != 0u)
+                                                         : ((ipc_cached_caps & allyfg::CAP_SR_OMNI) != 0u));
+            const bool has_res = sr_is_1440p ? ((ipc_cached_caps & allyfg::CAP_SR_OMNI_1440P) != 0u)
+                                             : (sr_is_2x ? ((ipc_cached_caps & allyfg::CAP_SR_OMNI_2X) != 0u)
+                                                         : (((ipc_cached_caps & allyfg::CAP_SR_OMNI) != 0u)
+                                                            || (!no_conc && ((ipc_cached_caps & allyfg::CAP_SR_TSR) != 0u))));
+            const bool want    = virtual_sr && cfg.upscale_npu && sr_npu_cap_ready
+                              && ipc_cached_connected && has_res;
+            return std::pair<bool, bool>{fused, want};
+        };
+        auto [use_fused_omni, want_npu_sr_fg] = compute_sr_fg_caps();
 
-        // Drain any pending async SR-only GPU captures & IPC before entering FG path
-        if (sr_was_async || sr_cap_submitted[1]) {
-            if (!drain_sr_caps()) return VK_ERROR_DEVICE_LOST;
-        }
-        if (sr_last_img_idx < sr_fences.size()) {
-            if (!wait_and_reset_fence_ref(d, sr_fences[sr_last_img_idx], sr_fence_submitted, sr_last_img_idx)) {
+        const bool mode_or_state_change = !fg_usable || (virtual_sr && (!sr_ready || sr_queue_family != qf))
+            || !gpu_ready || fg_queue_family != qf
+            || !ipc || !ipc_cached_connected || ipc_cached_epoch != last_ipc_epoch
+            || sr_was_async || sr_cap_submitted[1]
+            || !prev_enabled || cfg.async_npu != prev_async || cfg.model != prev_model
+            || cfg.upscale_npu != prev_sr_npu
+            || (want_npu_sr_fg != prev_want_npu_sr_fg);
+
+        if (mode_or_state_change) {
+            if (!collect_feeder(feeder_got_res, feeder_res_ok, feeder_res_slot)) {
                 return VK_ERROR_DEVICE_LOST;
             }
-        }
-        if (ipc->has_sr_in_flight()) {
-            if (!drain_feeder_and_caps()) return VK_ERROR_DEVICE_LOST;
-            feeder_got_res = false;
-            (void)ipc->send_sr_reset(est_real_fps, est_out_fps, false);
-            sr_frame_seq = 0;
-            sr_was_async = false;
-        }
-        sync_touch_scale(virtual_sr);
+            feeder_collected = true;
 
-        if (!prev_enabled || cfg.async_npu != prev_async || cfg.model != prev_model || cfg.upscale_npu != prev_sr_npu) {
-            if (!drain_feeder_and_caps()) return VK_ERROR_DEVICE_LOST;
-            feeder_got_res = false;
-            (void)ipc->send_reset(est_real_fps, est_out_fps, cfg.multiplier, true);
-            frame_seq = 0;
-            has_prev_frame = false;
-            prev_enabled = true;
-            prev_async = cfg.async_npu;
-            prev_sr_npu = cfg.upscale_npu;
-            prev_model = cfg.model;
+            if (!fg_usable || (virtual_sr && !init_sr_gpu(qf)) || !init_gpu(qf) || !ipc->ensure_connected()) {
+                refresh_ipc_snapshot();
+                (void)drain_pacer(/*flush_now=*/true);
+                (void)drain_feeder_and_caps();
+                if (ipc && (ipc->has_in_flight() || ipc->has_sr_in_flight())) {
+                    allyfg::IpcResp dummy{};
+                    (void)ipc->wait_resp(dummy, 350);
+                }
+                frame_seq = 0;
+                has_prev_frame = false;
+                prev_want_npu_sr_fg = false;
+                if (virtual_sr) return present_sr_only();
+                sr_using_npu = false;
+                sr_using_omni = false;
+                est_sr_npu_ms = 0.0f;
+                write_layer_stats(cfg, false, false);
+                fps_out_cnt++;
+                return passthrough_orig(need_recreate);
+            }
+            refresh_ipc_snapshot();
+            std::tie(use_fused_omni, want_npu_sr_fg) = compute_sr_fg_caps();
+
+            if (ipc->connect_epoch() != last_ipc_epoch) {
+                (void)drain_pacer(/*flush_now=*/true);
+                if (!drain_feeder_and_caps()) return VK_ERROR_DEVICE_LOST;
+                feeder_got_res = false;
+                last_ipc_epoch = ipc->connect_epoch();
+                frame_seq = 0;
+                has_prev_frame = false;
+            }
+
+            // Drain any pending async SR-only GPU captures & IPC before entering FG path
+            if (sr_was_async || sr_cap_submitted[1]) {
+                if (!drain_sr_caps()) return VK_ERROR_DEVICE_LOST;
+                feeder_got_res = false;
+            }
+            if (sr_last_img_idx < sr_fences.size()) {
+                if (!wait_and_reset_fence_ref(d, sr_fences[sr_last_img_idx], sr_fence_submitted, sr_last_img_idx)) {
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            }
+            if (ipc->has_sr_in_flight()) {
+                if (!drain_feeder_and_caps()) return VK_ERROR_DEVICE_LOST;
+                feeder_got_res = false;
+                (void)ipc->send_sr_reset(est_real_fps, est_out_fps, false);
+                sr_frame_seq = 0;
+                sr_was_async = false;
+            }
+            sync_touch_scale(virtual_sr);
+
+            if (!prev_enabled || cfg.async_npu != prev_async || cfg.model != prev_model
+                || cfg.upscale_npu != prev_sr_npu || want_npu_sr_fg != prev_want_npu_sr_fg) {
+                (void)drain_pacer(/*flush_now=*/true);
+                if (!drain_feeder_and_caps()) return VK_ERROR_DEVICE_LOST;
+                feeder_got_res = false;
+                (void)ipc->send_reset(est_real_fps, est_out_fps, cfg.multiplier, true);
+                frame_seq = 0;
+                has_prev_frame = false;
+                prev_enabled = true;
+                prev_async = cfg.async_npu;
+                prev_sr_npu = cfg.upscale_npu;
+                prev_model = cfg.model;
+                prev_want_npu_sr_fg = want_npu_sr_fg;
+            }
+        } else if (virtual_sr && x11_display_num >= 1u && (!touch_scale_sent || touch_scale_epoch != ipc_cached_epoch)) {
+            if (!collect_feeder(feeder_got_res, feeder_res_ok, feeder_res_slot)) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            feeder_collected = true;
+            sync_touch_scale(true);
+        }
+
+        if (want_npu_sr_fg) {
+            prev_want_npu_sr = true;
         }
 
         // Wait on previous frame's composite/present GPU work before reusing cmd buffers / images
@@ -3351,7 +4340,10 @@ struct SwapchainState {
         const size_t curr_ring = static_cast<size_t>(k % 3);
         const size_t cap_cur   = static_cast<size_t>(k % 2);
         const uint32_t curr_shm = static_cast<uint32_t>(k % allyfg::SHM_SLOTS);
+        const size_t active_rb = static_cast<size_t>(k & 1u);
         const VkImage sc_img = sc_images[image_idx];
+        const bool sc_is_srgb  = is_srgb_format(sc_format);
+        const bool sc_is_scrgb = (sc_format == VK_FORMAT_R16G16B16A16_SFLOAT);
 
         // Ensure capture slot cap_cur (from k-2) is retired before recording cmd_captures[cap_cur]
         if (!wait_and_reset_fence(d, fence_captures[cap_cur], fg_cap_submitted[cap_cur])) {
@@ -3364,7 +4356,8 @@ struct SwapchainState {
         GpuImage& curr_down = down_imgs_xv[curr_ring];
 
         // ---- Optional Stage 2 NPU SR inside FG+SR mode (unified single-pass OP_SR_FG_PROCESS!) ----
-        auto* shm = ipc->shm();
+        // Note: ipc->shm() is NOT dereferenced until after collect_feeder() below so main thread
+        // never races feeder_thread!
         bool have_flow = false;
         uint32_t flow_out_model_id = allyfg::MODEL_XDNA_VFI;
         uint32_t flow_out_planes = allyfg::XV_PLANES;
@@ -3372,20 +4365,18 @@ struct SwapchainState {
         bool present_prev_as_real = false;
         bool fg_sr_has_npu = false;
 
-        const bool has_srfg_for_res = sr_is_1440p ? ipc->has_omni_1440p_model()
-                                                  : (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_sr_or_omni_model());
-        const bool use_fused_omni   = sr_is_1440p ? ipc->has_omni_1440p_model()
-                                                  : (sr_is_2x ? ipc->has_omni_2x_model() : ipc->has_omni_model());
         const size_t fg_sr_copy_bytes = sr_is_1440p ? allyfg::SR1440_OUT_BYTES : allyfg::SR_OUT_BYTES;
-        const bool want_npu_sr_fg = virtual_sr && cfg.upscale_npu && sr_npu_cap_ready
-                                 && has_srfg_for_res && (shm != nullptr);
         const bool async_npu_sr_fg = want_npu_sr_fg && cfg.async_npu;
         // Zero-drain background feeder eliminates fence_capture CPU/GPU serialization with ZERO extra latency!
         // Only frame k==0 in native non-SR mode waits synchronously (because need_blit_real is false on k==0).
         const bool use_async_feeder = cfg.async_npu && (virtual_sr || k >= 1);
         const bool need_down_readback = (!want_npu_sr_fg) || (!use_fused_omni);
-        const size_t curr_sr_r = static_cast<size_t>(k % 2);
-        const size_t prev_sr_r = static_cast<size_t>((k + 1) % 2);
+        // Use all 3 slots of sr_lr_ring[3] so cap(k) NEVER races up_cb(k-1) or up_cb(k-2)!
+        const size_t curr_sr_r = static_cast<size_t>(k % 3);
+        const size_t prev_sr_r = (k >= 1) ? static_cast<size_t>((k - 1) % 3) : 0u;
+        // In Virtual SR+FG async mode (k >= 1), deferring cmd_cap(k) until AFTER up_cb(k-1)+cmd_interp+cmd_real
+        // lets the Radeon GPU shade & interpolate frame k-1 immediately without waiting behind frame k's render!
+        const bool defer_cap_after_composite = async_npu_sr_fg && (k >= 1);
 
         // Copy ready NPU flow planes into flow_stage BEFORE calling send_req() (send_req can disconnect & munmap shm!).
         auto stage_flow_from_slot = [&](const allyfg::ShmRegion* reg, uint32_t slot_idx) -> bool {
@@ -3408,13 +4399,9 @@ struct SwapchainState {
             return true;
         };
 
-        // ---- Step A: Record & Submit Capture of frame k into slot cap_cur ----
-        VkCommandBuffer cmd_cap = cmd_captures[cap_cur];
-        d.ResetCommandBuffer(cmd_cap, 0);
         VkCommandBufferBeginInfo cbi{};
         cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        d.BeginCommandBuffer(cmd_cap, &cbi);
 
         VkImageBlit full_blit{};
         full_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -3422,226 +4409,271 @@ struct SwapchainState {
         full_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         full_blit.dstOffsets[1] = {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
 
-        if (want_npu_sr_fg) {
-            // Fast 1-pass transfer capture into double-buffered sr_cap_imgs[cap_cur] + sr_lr_ring[curr_sr_r] + curr_down!
-            VkImageMemoryBarrier b_in[4] = {
-                mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
-                           VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(sr_lr_ring[curr_sr_r].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                mk_barrier(sr_cap_imgs[cap_cur].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                mk_barrier(curr_down.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 4, b_in);
+        bool cap_submitted = false;
+        bool consumed_wait_sems = false;
 
-            VkImageBlit lr_blit{};
-            lr_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            lr_blit.srcOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
-            lr_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            lr_blit.dstOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
-            VkImageBlit cap_blit = lr_blit;
-            cap_blit.dstOffsets[1] = {static_cast<int32_t>(sr_cap_w), static_cast<int32_t>(sr_cap_h), 1};
-            const VkFilter cap_flt = (lr_extent.width == sr_cap_w && lr_extent.height == sr_cap_h)
-                                   ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-            d.CmdBlitImage(cmd_cap, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           sr_lr_ring[curr_sr_r].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &lr_blit, VK_FILTER_NEAREST);
-            d.CmdBlitImage(cmd_cap, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           sr_cap_imgs[cap_cur].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cap_blit, cap_flt);
+        // ---- Step A helper: Record & Submit Capture of frame k into slot cap_cur ----
+        auto submit_fg_capture = [&](VkSemaphore signal_sem = VK_NULL_HANDLE) -> VkResult {
+            VkCommandBuffer cmd_cap = cmd_captures[cap_cur];
+            d.ResetCommandBuffer(cmd_cap, 0);
+            d.BeginCommandBuffer(cmd_cap, &cbi);
 
-            VkImageBlit down_blit{};
-            down_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            down_blit.srcOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
-            down_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            down_blit.dstOffsets[1] = {static_cast<int32_t>(req_in_w), static_cast<int32_t>(req_in_h), 1};
-            d.CmdBlitImage(cmd_cap, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &down_blit, VK_FILTER_LINEAR);
+            if (want_npu_sr_fg) {
+                // Anti-aliased 4x4 box-downscale into sr_cap_imgs[cap_cur] + curr_down (512x288 perceptual UNORM)
+                // + 1:1 copy into sr_lr_ring[curr_sr_r], with explicit TRANSFER_WRITE -> HOST_READ barriers!
+                VkImageMemoryBarrier b_in[4] = {
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                               VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                    mk_barrier(sr_cap_imgs[cap_cur].image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+                    mk_barrier(curr_down.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+                    mk_barrier(sr_lr_ring[curr_sr_r].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                };
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 4u, b_in);
 
-            VkImageMemoryBarrier b_mid[4] = {
-                mk_barrier(sr_cap_imgs[cap_cur].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(curr_down.image, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           need_down_readback ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           need_down_readback ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                mk_barrier(sr_lr_ring[curr_sr_r].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                 0, 0, nullptr, 0, nullptr, 4, b_mid);
+                record_downscale_box(cmd_cap, sr_cap_box_sets[image_idx][cap_cur],
+                                     lr_extent.width, lr_extent.height, sr_cap_w, sr_cap_h);
+                record_downscale_box(cmd_cap, fg_down_box_sets[image_idx * 3u + curr_ring],
+                                     lr_extent.width, lr_extent.height, req_in_w, req_in_h);
 
-            VkBufferImageCopy sbic{};
-            sbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            sbic.imageExtent = {sr_cap_w, sr_cap_h, 1};
-            d.CmdCopyImageToBuffer(cmd_cap, sr_cap_imgs[cap_cur].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                   sr_in_stages[cap_cur].buf, 1, &sbic);
-        } else if (virtual_sr) {
-            // Upscale virtual LR frame -> sr_out_img (HR) -> src_imgs[curr_ring] (HR),
-            // and downscale LR frame directly -> curr_down (512x288) for NPU optical flow.
-            VkImageMemoryBarrier b_sr_in[2] = {
-                mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
-                           VK_ACCESS_SHADER_READ_BIT,
-                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                mk_barrier(sr_out_img.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 2, b_sr_in);
+                VkImageMemoryBarrier b_mid[3] = {
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(sr_cap_imgs[cap_cur].image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(curr_down.image, VK_ACCESS_SHADER_WRITE_BIT,
+                               need_down_readback ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL,
+                               need_down_readback ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                };
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 3u, b_mid);
 
-            d.CmdBindPipeline(cmd_cap, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipeline);
-            d.CmdBindDescriptorSets(cmd_cap, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipe_layout, 0, 1, &sr_desc_sets[image_idx], 0, nullptr);
-            uint32_t sr_flags = (cfg.split_screen ? 1u : 0u)
-                              | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u)
-                              | (fg_sr_has_npu ? 4u : 0u)
-                              | ((is_srgb_format(sc_format) || sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 0u)
-                              | ((fg_sr_has_npu && sr_is_2x) ? 16u : 0u)
-                              | ((fg_sr_has_npu && sr_is_1440p) ? 32u : 0u);
-            SrPushConstants spc{
-                static_cast<float>(lr_extent.width),
-                static_cast<float>(lr_extent.height),
-                static_cast<float>(extent.width),
-                static_cast<float>(extent.height),
-                cfg.upscale_sharpness,
-                sr_flags,
-            };
-            d.CmdPushConstants(cmd_cap, sr_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
-            d.CmdDispatch(cmd_cap, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);
+                VkImageBlit lr_blit{};
+                lr_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                lr_blit.srcOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
+                lr_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                lr_blit.dstOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
+                d.CmdBlitImage(cmd_cap, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               sr_lr_ring[curr_sr_r].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &lr_blit, VK_FILTER_NEAREST);
 
-            VkImageMemoryBarrier b_pre[4] = {
-                mk_barrier(sr_out_img.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(src_imgs[curr_ring].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                mk_barrier(curr_down.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 4, b_pre);
+                VkBufferImageCopy sbic{};
+                sbic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                sbic.imageExtent = {sr_cap_w, sr_cap_h, 1};
+                d.CmdCopyImageToBuffer(cmd_cap, sr_cap_imgs[cap_cur].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       sr_in_stages[cap_cur].buf, 1, &sbic);
 
-            d.CmdBlitImage(cmd_cap, sr_out_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           src_imgs[curr_ring].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &full_blit, VK_FILTER_NEAREST);
+                VkBufferMemoryBarrier bbs[2];
+                uint32_t bb_cnt = 0;
+                bbs[bb_cnt++] = mk_buf_readback_barrier(sr_in_stages[cap_cur].buf, sr_cap_bytes);
 
-            VkImageBlit down_blit{};
-            down_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            down_blit.srcOffsets[1] = {static_cast<int32_t>(lr_extent.width), static_cast<int32_t>(lr_extent.height), 1};
-            down_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            down_blit.dstOffsets[1] = {static_cast<int32_t>(req_in_w), static_cast<int32_t>(req_in_h), 1};
-            d.CmdBlitImage(cmd_cap, lr_imgs[image_idx].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &down_blit, VK_FILTER_LINEAR);
-
-            VkImageMemoryBarrier b_mid[3] = {
-                mk_barrier(curr_down.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(src_imgs[curr_ring].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                 0, 0, nullptr, 0, nullptr, 3, b_mid);
-        } else {
-            VkImageMemoryBarrier b_pre[3] = {
-                mk_barrier(sc_img, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
-                           VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(src_imgs[curr_ring].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                mk_barrier(curr_down.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 3, b_pre);
-
-            d.CmdBlitImage(cmd_cap, sc_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           src_imgs[curr_ring].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &full_blit, VK_FILTER_NEAREST);
-
-            VkImageBlit down_blit{};
-            down_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            down_blit.srcOffsets[1] = {static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), 1};
-            down_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            down_blit.dstOffsets[1] = {static_cast<int32_t>(req_in_w), static_cast<int32_t>(req_in_h), 1};
-            d.CmdBlitImage(cmd_cap, sc_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &down_blit, VK_FILTER_LINEAR);
-
-            VkImageMemoryBarrier b_mid[3] = {
-                mk_barrier(curr_down.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                mk_barrier(src_imgs[curr_ring].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                mk_barrier(sc_img, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
-            };
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                 0, 0, nullptr, 0, nullptr, 3, b_mid);
-        }
-
-        if (need_down_readback) {
-            VkBufferImageCopy bic{};
-            bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            bic.imageExtent = {req_in_w, req_in_h, 1};
-            d.CmdCopyImageToBuffer(cmd_cap, curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                   down_stages[cap_cur].buf, 1, &bic);
-
-            VkImageMemoryBarrier b_down_ro = mk_barrier(
-                curr_down.image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &b_down_ro);
-        }
-
-        d.EndCommandBuffer(cmd_cap);
-
-        std::vector<VkPipelineStageFlags> wait_stages(orig_info->waitSemaphoreCount,
-                                                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-        VkSubmitInfo sub_cap{};
-        sub_cap.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        sub_cap.waitSemaphoreCount = orig_info->waitSemaphoreCount;
-        sub_cap.pWaitSemaphores = orig_info->pWaitSemaphores;
-        sub_cap.pWaitDstStageMask = wait_stages.data();
-        sub_cap.commandBufferCount = 1;
-        sub_cap.pCommandBuffers = &cmd_cap;
-        VkResult cap_res = d.QueueSubmit(queue, 1, &sub_cap, fence_captures[cap_cur]);
-        if (cap_res != VK_SUCCESS) {
-            if (virtual_sr) {
-                if (cap_res != VK_ERROR_DEVICE_LOST) {
-                    if (signal_present_fences(d, queue, orig_info, false, false)) mark_wait_consumed();
-                    return VK_ERROR_OUT_OF_DATE_KHR;
+                VkImageMemoryBarrier b_out[3];
+                uint32_t bo_cnt = 0;
+                b_out[bo_cnt++] = mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_TRANSFER_READ_BIT, 0,
+                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                b_out[bo_cnt++] = mk_barrier(sr_lr_ring[curr_sr_r].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                if (need_down_readback) {
+                    VkBufferImageCopy bic{};
+                    bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    bic.imageExtent = {req_in_w, req_in_h, 1};
+                    d.CmdCopyImageToBuffer(cmd_cap, curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                           down_stages[cap_cur].buf, 1, &bic);
+                    bbs[bb_cnt++] = mk_buf_readback_barrier(down_stages[cap_cur].buf, req_in_bytes);
+                    b_out[bo_cnt++] = mk_barrier(curr_down.image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 0, nullptr, bb_cnt, bbs, bo_cnt, b_out);
+            } else if (virtual_sr) {
+                // Spatial SR upscale (lr_imgs -> sr_out_img -> src_imgs[curr_ring]) + 4x4 box downscale (lr_imgs -> curr_down)
+                VkImageMemoryBarrier b_sr_in[3] = {
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                               VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                    mk_barrier(sr_out_img.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+                    mk_barrier(curr_down.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+                };
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 3u, b_sr_in);
+
+                d.CmdBindPipeline(cmd_cap, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipeline);
+                d.CmdBindDescriptorSets(cmd_cap, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipe_layout,
+                                        0, 1, &sr_desc_sets[active_rb][image_idx], 0, nullptr);
+                uint32_t sr_flags = (cfg.split_screen ? 1u : 0u)
+                                  | (sc_is_scrgb ? 2u : 0u)
+                                  | (sc_is_srgb ? 8u : 0u)
+                                  | ((sc_is_srgb && !sr_lr_has_unorm) ? 64u : 0u);
+                SrPushConstants spc{
+                    static_cast<float>(lr_extent.width),
+                    static_cast<float>(lr_extent.height),
+                    static_cast<float>(extent.width),
+                    static_cast<float>(extent.height),
+                    cfg.upscale_sharpness,
+                    sr_flags,
+                };
+                d.CmdPushConstants(cmd_cap, sr_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+                d.CmdDispatch(cmd_cap, (extent.width + 63u) / 64u, (extent.height + 3u) / 4u, 1u);
+
+                record_downscale_box(cmd_cap, fg_down_box_sets[image_idx * 3u + curr_ring],
+                                     lr_extent.width, lr_extent.height, req_in_w, req_in_h);
+
+                VkImageMemoryBarrier b_pre[4] = {
+                    mk_barrier(sr_out_img.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(curr_down.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(src_imgs[curr_ring].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                    mk_barrier(lr_imgs[image_idx].image, VK_ACCESS_SHADER_READ_BIT, 0,
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+                };
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                     0, 0, nullptr, 0, nullptr, 4u, b_pre);
+
+                d.CmdBlitImage(cmd_cap, sr_out_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               src_imgs[curr_ring].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &full_blit, VK_FILTER_NEAREST);
+
+                VkBufferImageCopy bic{};
+                bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bic.imageExtent = {req_in_w, req_in_h, 1};
+                d.CmdCopyImageToBuffer(cmd_cap, curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       down_stages[cap_cur].buf, 1, &bic);
+
+                VkImageMemoryBarrier b_out[2] = {
+                    mk_barrier(curr_down.image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                    mk_barrier(src_imgs[curr_ring].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                };
+                VkBufferMemoryBarrier bb_out = mk_buf_readback_barrier(down_stages[cap_cur].buf, req_in_bytes);
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 0, nullptr, 1u, &bb_out, 2u, b_out);
+            } else {
+                // Native non-SR FG: blit sc_img -> src_imgs[curr_ring] (1:1), then 4x4 box downscale
+                // src_imgs[curr_ring] -> curr_down (512x288 perceptual UNORM) -> down_stages[cap_cur]
+                VkImageMemoryBarrier b_pre[2] = {
+                    mk_barrier(sc_img, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                               VK_ACCESS_TRANSFER_READ_BIT,
+                               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                    mk_barrier(src_imgs[curr_ring].image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                };
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 2u, b_pre);
+
+                d.CmdBlitImage(cmd_cap, sc_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               src_imgs[curr_ring].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &full_blit, VK_FILTER_NEAREST);
+
+                VkImageMemoryBarrier b_mid[3] = {
+                    mk_barrier(src_imgs[curr_ring].image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                    mk_barrier(curr_down.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
+                    mk_barrier(sc_img, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+                };
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 3u, b_mid);
+
+                record_downscale_box(cmd_cap, fg_down_box_sets[curr_ring],
+                                     extent.width, extent.height, req_in_w, req_in_h);
+
+                VkImageMemoryBarrier b_down_src = mk_barrier(
+                    curr_down.image, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1u, &b_down_src);
+
+                VkBufferImageCopy bic{};
+                bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bic.imageExtent = {req_in_w, req_in_h, 1};
+                d.CmdCopyImageToBuffer(cmd_cap, curr_down.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       down_stages[cap_cur].buf, 1, &bic);
+
+                VkImageMemoryBarrier b_down_ro = mk_barrier(
+                    curr_down.image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                VkBufferMemoryBarrier bb_out = mk_buf_readback_barrier(down_stages[cap_cur].buf, req_in_bytes);
+                d.CmdPipelineBarrier(cmd_cap, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 0, nullptr, 1u, &bb_out, 1u, &b_down_ro);
+            }
+
+            d.EndCommandBuffer(cmd_cap);
+
+            std::vector<VkPipelineStageFlags> wait_stages(orig_info->waitSemaphoreCount,
+                                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            VkSubmitInfo sub_cap{};
+            sub_cap.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            sub_cap.waitSemaphoreCount = orig_info->waitSemaphoreCount;
+            sub_cap.pWaitSemaphores = orig_info->pWaitSemaphores;
+            sub_cap.pWaitDstStageMask = wait_stages.data();
+            sub_cap.commandBufferCount = 1;
+            sub_cap.pCommandBuffers = &cmd_cap;
+            sub_cap.signalSemaphoreCount = (signal_sem != VK_NULL_HANDLE) ? 1u : 0u;
+            sub_cap.pSignalSemaphores = (signal_sem != VK_NULL_HANDLE) ? &signal_sem : nullptr;
+            VkResult cap_res = d.locked_queue_submit(queue, 1, &sub_cap, fence_captures[cap_cur]);
+            if (cap_res == VK_SUCCESS) {
+                cap_submitted = true;
+                consumed_wait_sems = true;
+                mark_wait_consumed();
+                fg_cap_submitted[cap_cur] = true;
+            }
+            return cap_res;
+        };
+
+        // Submit cmd_cap(k) BEFORE collect_feeder() whenever we don't defer it past composite,
+        // so GPU capture of frame k overlaps cleanly with any remaining NPU(k-1) execution!
+        if (!defer_cap_after_composite) {
+            VkResult cap_res = submit_fg_capture();
+            if (cap_res != VK_SUCCESS) {
+                if (virtual_sr) {
+                    if (cap_res != VK_ERROR_DEVICE_LOST) {
+                        if (signal_present_fences(d, queue, orig_info, false, false)) mark_wait_consumed();
+                        return VK_ERROR_OUT_OF_DATE_KHR;
+                    }
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                fps_out_cnt++;
+                return passthrough_orig(need_recreate);
+            }
+        }
+
+        // Collect frame k-1's background NPU result if not already collected during mode check
+        if (!feeder_collected) {
+            if (!collect_feeder(feeder_got_res, feeder_res_ok, feeder_res_slot)) {
                 return VK_ERROR_DEVICE_LOST;
             }
-            fps_out_cnt++;
-            return passthrough_orig(need_recreate);
+            feeder_collected = true;
         }
-        mark_wait_consumed();
-        fg_cap_submitted[cap_cur] = true;
 
         // ---- Step B: Stage ready NPU results (k-1 in zero-drain async mode, or sync k in low-latency mode) ----
+        allyfg::ShmRegion* shm = ipc ? ipc->shm() : nullptr;
         bool pending_feeder_kick = false;
         AsyncNpuJob next_job{};
 
         if (use_async_feeder) {
             // Zero-drain path: DO NOT wait on fence_captures[cap_cur] here!
-            // Consume frame k-1's finished NPU outputs right now while GPU executes render(k) + cmd_capture(k).
-            shm = ipc->shm();
             if (feeder_got_res && feeder_res_ok && shm) {
                 if (want_npu_sr_fg) {
                     const auto& ps = shm->sr_slots[feeder_res_slot];
                     if (k >= 1 && ps.ready && ps.status == 0) {
-                        std::memcpy(sr_res_buf.mapped, ps.out_res_i8, fg_sr_copy_bytes);
+                        std::memcpy(sr_res_bufs[active_rb].mapped, ps.out_res_i8, fg_sr_copy_bytes);
                         fg_sr_has_npu = true;
                         if (ps.npu_ms > 0.0f) {
                             est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? ps.npu_ms : (est_sr_npu_ms * 0.85f + ps.npu_ms * 0.15f);
@@ -3658,8 +4690,9 @@ struct SwapchainState {
                 present_prev_as_real = true;
                 pair_slot_b = static_cast<size_t>((k - 1) % 3);
             }
-            // Prepare background feeder job for frame k (kicked right after GPU submits Step C+D!)
+            // Prepare background feeder job for frame k (kicked right after GPU submits Step C+D + cap!)
             if (shm) {
+                next_job.is_sr_only = false;
                 next_job.is_sr_fg = want_npu_sr_fg;
                 next_job.is_2x = want_npu_sr_fg && sr_is_2x;
                 next_job.is_1440p = want_npu_sr_fg && sr_is_1440p;
@@ -3722,7 +4755,7 @@ struct SwapchainState {
                             if (shm) {
                                 const auto& cur_ss = shm->sr_slots[curr_shm];
                                 if (cur_ss.ready && cur_ss.status == 0) {
-                                    std::memcpy(sr_res_buf.mapped, cur_ss.out_res_i8, fg_sr_copy_bytes);
+                                    std::memcpy(sr_res_bufs[active_rb].mapped, cur_ss.out_res_i8, fg_sr_copy_bytes);
                                     fg_sr_has_npu = true;
                                     if (cur_ss.npu_ms > 0.0f) {
                                         est_sr_npu_ms = (est_sr_npu_ms == 0.0f) ? cur_ss.npu_ms : (est_sr_npu_ms * 0.85f + cur_ss.npu_ms * 0.15f);
@@ -3739,11 +4772,7 @@ struct SwapchainState {
                 } else {
                     allyfg::IpcReq req{allyfg::OP_PROCESS, curr_shm, est_real_fps, est_out_fps, cfg.multiplier, 1u};
                     if (cfg.async_npu) {
-                        // Native non-SR k==0: kick async NPU via feeder-free send_req, or wait on next frame
                         if (ipc->send_req(req)) {
-                            // Immediately collect into feeder result state for k==1? Even simpler:
-                            // kick feeder with already-done fence? No, k==0 has no prev frame so just
-                            // let feeder run wait_resp or run sync once on k==0 (1 frame out of entire session!).
                             allyfg::IpcResp resp{};
                             (void)ipc->wait_resp(resp, 350);
                         }
@@ -3782,16 +4811,17 @@ struct SwapchainState {
 
             d.CmdBindPipeline(up_cb, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipeline);
             VkDescriptorSet up_set = direct_write
-                ? sr_to_src_desc_sets[src_lr_idx][dst_ring]
-                : sr_ring_desc_sets[src_lr_idx];
+                ? sr_to_src_desc_sets[active_rb][src_lr_idx][dst_ring]
+                : sr_ring_desc_sets[active_rb][src_lr_idx];
             d.CmdBindDescriptorSets(up_cb, VK_PIPELINE_BIND_POINT_COMPUTE, sr_pipe_layout,
                                     0, 1, &up_set, 0, nullptr);
             uint32_t sr_flags = (cfg.split_screen ? 1u : 0u)
-                              | ((sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 2u : 0u)
+                              | (sc_is_scrgb ? 2u : 0u)
                               | (fg_sr_has_npu ? 4u : 0u)
-                              | ((is_srgb_format(sc_format) || sc_format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 0u)
+                              | (sc_is_srgb ? 8u : 0u)
                               | ((fg_sr_has_npu && sr_is_2x) ? 16u : 0u)
-                              | ((fg_sr_has_npu && sr_is_1440p) ? 32u : 0u);
+                              | ((fg_sr_has_npu && sr_is_1440p) ? 32u : 0u)
+                              | ((sc_is_srgb && !sr_ring_has_unorm) ? 64u : 0u);
             SrPushConstants spc{
                 static_cast<float>(lr_extent.width),
                 static_cast<float>(lr_extent.height),
@@ -3801,10 +4831,9 @@ struct SwapchainState {
                 sr_flags,
             };
             d.CmdPushConstants(up_cb, sr_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
-            d.CmdDispatch(up_cb, (extent.width + 15) / 16, (extent.height + 15) / 16, 1);
+            d.CmdDispatch(up_cb, (extent.width + 63u) / 64u, (extent.height + 3u) / 4u, 1u);
 
             if (direct_write) {
-                // Zero-blit direct path: transition src_imgs[dst_ring] straight to SHADER_READ_ONLY!
                 VkImageMemoryBarrier b_up_out = mk_barrier(
                     src_imgs[dst_ring].image, VK_ACCESS_SHADER_WRITE_BIT,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
@@ -3840,11 +4869,10 @@ struct SwapchainState {
             sub_up.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             sub_up.commandBufferCount = 1;
             sub_up.pCommandBuffers = &up_cb;
-            VkResult up_res = d.QueueSubmit(queue, 1, &sub_up, sr_fence_caps[0]);
+            VkResult up_res = d.locked_queue_submit(queue, 1, &sub_up, sr_fence_caps[0]);
             if (up_res != VK_SUCCESS) {
-                frame_seq++;
                 if (up_res != VK_ERROR_DEVICE_LOST) {
-                    (void)signal_present_fences(d, queue, orig_info, true, false);
+                    if (signal_present_fences(d, queue, orig_info, consumed_wait_sems, false)) mark_wait_consumed();
                     return VK_ERROR_OUT_OF_DATE_KHR;
                 }
                 return VK_ERROR_DEVICE_LOST;
@@ -3853,11 +4881,11 @@ struct SwapchainState {
         }
 
         sr_using_npu = fg_sr_has_npu;
+        sr_using_omni = fg_sr_has_npu && use_fused_omni;
+        if (!fg_sr_has_npu) est_sr_npu_ms = 0.0f;
         write_layer_stats(cfg, virtual_sr, true);
 
-        frame_seq++;
-
-        // ---- Step C: Emit (mult - 1) interpolated frames + 1 real frame ----
+        // ---- Step C: Emit (mult - 1) interpolated frames + 1 real frame (with VRR/MAILBOX pacing!) ----
         uint32_t mult = std::clamp(cfg.multiplier, 2u, 4u);
         const size_t spare_imgs = (sc_images.size() > static_cast<size_t>(min_sc_images))
                                 ? (sc_images.size() - static_cast<size_t>(min_sc_images))
@@ -3866,11 +4894,42 @@ struct SwapchainState {
                           ? std::min<uint32_t>(mult - 1u, static_cast<uint32_t>(std::min<size_t>(spare_imgs, 3u)))
                           : 0u;
 
+        // Wait gently for previous burst's paced present to finish before acquiring new swapchain images
+        // (typically 0.0ms wait since we pace at 96% of T_real; flushes immediately on n_interp==0 or recreate).
+        {
+            VkResult perr = drain_pacer(/*flush_now=*/(n_interp == 0 || need_recreate));
+            if (perr < 0) {
+                if (perr != VK_ERROR_DEVICE_LOST) {
+                    if (signal_present_fences(d, queue, orig_info, consumed_wait_sems, false)) mark_wait_consumed();
+                }
+                return perr;
+            }
+        }
+
+        const Clock::time_point t_burst = Clock::now();
+        if (has_fg_burst_tp) {
+            double dt_ns = std::chrono::duration<double, std::nano>(t_burst - last_fg_burst_tp).count();
+            if (dt_ns >= 4.0e6 && dt_ns <= 100.0e6) {
+                const double alpha = (dt_ns < ema_frame_ns) ? 0.45 : 0.20;
+                ema_frame_ns = (1.0 - alpha) * ema_frame_ns + alpha * dt_ns;
+            }
+        }
+        last_fg_burst_tp = t_burst;
+        has_fg_burst_tp = true;
+
+        const bool force_fifo  = (cfg.present_mode == allyfg::PresentModeCfg::Fifo && fifo_mode_allowed);
+        const bool inject_fifo = force_fifo && game_used_dynamic_present_mode;
+        PacedPresentItem real_paced{};
+        const bool can_pace_real = deep_copy_present_pnext(orig_info->pNext, force_fifo, inject_fifo, virtual_sr, real_paced);
+        const bool use_paced_burst = (n_interp > 0) && !need_recreate && can_pace_real;
+        const double slot_ns = std::clamp(ema_frame_ns * 0.96 / static_cast<double>(n_interp + 1u), 2.0e6, 33.0e6);
+
         VkSemaphore last_chain_sem = VK_NULL_HANDLE;
         uint32_t last_chain_idx = UINT32_MAX;
         VkSemaphore direct_real_present_sem = VK_NULL_HANDLE;
         size_t direct_real_psem_slot = SIZE_MAX;
         const bool need_blit_real = present_prev_as_real || virtual_sr;
+        uint32_t interp_presented = 0;
 
         if (n_interp > 0) {
             const bool out_is_omni2x = (flow_out_model_id == allyfg::MODEL_XDNA_OMNI_2X && flow_out_planes >= 4u);
@@ -3883,11 +4942,13 @@ struct SwapchainState {
 
             update_descriptors(pair_slot_a, pair_slot_b, flow_out_model_id);
 
+            const bool fg_is_lin = sc_is_srgb || sc_is_scrgb;
             uint32_t pc_flags = 1u
                               | (cfg.hud_lock ? 2u : 0u)
                               | (cfg.split_screen ? 4u : 0u)
-                              | 8u
-                              | (cfg.edge_bilateral ? 16u : 0u);
+                              | (fg_is_lin ? 8u : 0u)
+                              | (cfg.edge_bilateral ? 16u : 0u)
+                              | (sc_is_scrgb ? 32u : 0u);
 
             GpuImage& fa = out_is_omni2x ? flow_a_omni2x   : (out_is_omni ? flow_a_omni   : flow_a_xv);
             GpuImage& fb = out_is_omni2x ? flow_b_omni2x   : (out_is_omni ? flow_b_omni   : flow_b_xv);
@@ -3900,7 +4961,7 @@ struct SwapchainState {
                                                      sem_acquire[i], VK_NULL_HANDLE, &aq_idx);
                 if (aqr != VK_SUCCESS && aqr != VK_SUBOPTIMAL_KHR) {
                     if (last_chain_sem != VK_NULL_HANDLE) {
-                        d.QueueWaitIdle(queue);
+                        (void)d.locked_queue_wait_idle(queue);
                         if (last_chain_idx < sem_chain.size()) recreate_semaphore(d, sem_chain[last_chain_idx]);
                         last_chain_sem = VK_NULL_HANDLE;
                         last_chain_idx = UINT32_MAX;
@@ -3913,7 +4974,7 @@ struct SwapchainState {
                 d.BeginCommandBuffer(cb, &cbi);
 
                 if (i == 0) {
-                    // Upload 4 RGBA16F flow/logit/aux textures (XDNA-VFI 256x144 or XDNA-Omni 320x180)
+                    // Upload 4 RGBA16F flow/logit/aux textures (XDNA-VFI 256x144 or XDNA-Omni 320x180 / 240x135)
                     VkImageMemoryBarrier fb_pre[4] = {
                         mk_barrier(fa.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
@@ -3985,7 +5046,7 @@ struct SwapchainState {
                                1, &full_blit, VK_FILTER_NEAREST);
 
                 VkImageMemoryBarrier b_pres = mk_barrier(
-                    dst_sc, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                    dst_sc, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &b_pres);
@@ -4011,19 +5072,19 @@ struct SwapchainState {
                 sub.pCommandBuffers = &cb;
                 sub.signalSemaphoreCount = 2;
                 sub.pSignalSemaphores = sig_sems;
-                VkResult isub_res = d.QueueSubmit(queue, 1, &sub, is_last_direct ? fence_present : VK_NULL_HANDLE);
+                VkResult isub_res = d.locked_queue_submit(queue, 1, &sub, is_last_direct ? fence_present : VK_NULL_HANDLE);
                 if (isub_res != VK_SUCCESS) {
-                    // Do NOT destroy sem_acquire[i] here: WSI acquire signal may still be pending
-                    // (cleaned up after vkDestroySwapchainKHR). Mark unusable & force clean recreate.
-                    d.QueueWaitIdle(queue);
-                    if (last_chain_idx < sem_chain.size() && !recreate_semaphore(d, sem_chain[last_chain_idx])) {
-                        usable = false;
-                    }
-                    usable = false;
                     if (isub_res != VK_ERROR_DEVICE_LOST) {
-                        (void)signal_present_fences(d, queue, orig_info, true, false);
+                        (void)drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+                        (void)d.locked_queue_wait_idle(queue);
+                        if (last_chain_idx < sem_chain.size() && !recreate_semaphore(d, sem_chain[last_chain_idx])) {
+                            usable = false;
+                        }
+                        usable = false;
+                        if (signal_present_fences(d, queue, orig_info, consumed_wait_sems, false)) mark_wait_consumed();
                         return VK_ERROR_OUT_OF_DATE_KHR;
                     }
+                    usable = false;
                     return VK_ERROR_DEVICE_LOST;
                 }
                 if (is_last_direct) {
@@ -4037,34 +5098,57 @@ struct SwapchainState {
                     last_chain_idx = i;
                 }
 
-                VkPresentInfoKHR pi{};
-                pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-                pi.waitSemaphoreCount = 1;
-                pi.pWaitSemaphores = &psem;
-                pi.swapchainCount = 1;
-                pi.pSwapchains = &swapchain;
-                pi.pImageIndices = &aq_idx;
-                VkResult pr = filter_wsi_result(d.QueuePresentKHR(queue, &pi), false);
-                if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
-                    fps_out_cnt++;
-                } else {
-                    d.QueueWaitIdle(queue);
-                    if (!recreate_semaphore(d, sem_present[psem_slot])) usable = false;
-                    if (is_last_direct) {
-                        if (!recreate_semaphore(d, sem_present[direct_psem_slot])) usable = false;
-                        direct_real_present_sem = VK_NULL_HANDLE;
-                    } else if (last_chain_idx < sem_chain.size()) {
-                        if (!recreate_semaphore(d, sem_chain[last_chain_idx])) usable = false;
+                if (i > 0 && use_paced_burst) {
+                    // Schedule interp[1..n-1] evenly at t_burst + i * slot_ns on the paced presenter thread
+                    PacedPresentItem ip{};
+                    ip.queue = queue;
+                    ip.img_idx = aq_idx;
+                    ip.wait_sem = psem;
+                    ip.psem_slot = psem_slot;
+                    ip.is_real = false;
+                    ip.has_mode = inject_fifo;
+                    ip.mode = VK_PRESENT_MODE_FIFO_KHR;
+                    ip.target_tp = t_burst + std::chrono::duration_cast<Clock::duration>(
+                        std::chrono::nanoseconds(static_cast<int64_t>(slot_ns * static_cast<double>(i))));
+                    ensure_pacer_started();
+                    {
+                        std::lock_guard<std::mutex> plk(pacer_mu);
+                        pacer_queue.push_back(ip);
                     }
-                    last_chain_sem = VK_NULL_HANDLE;
-                    last_chain_idx = UINT32_MAX;
-                    if (pr == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_OUT_OF_DATE_KHR) {
-                        if (pr != VK_ERROR_DEVICE_LOST) {
-                            (void)signal_present_fences(d, queue, orig_info, true, false);
+                    pacer_cv.notify_one();
+                    interp_presented++;
+                } else {
+                    PresentPNextPatcher interp_pnext;
+                    VkPresentInfoKHR pi{};
+                    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+                    pi.pNext = interp_pnext.build(nullptr, force_fifo, false, inject_fifo);
+                    pi.waitSemaphoreCount = 1;
+                    pi.pWaitSemaphores = &psem;
+                    pi.swapchainCount = 1;
+                    pi.pSwapchains = &swapchain;
+                    pi.pImageIndices = &aq_idx;
+                    VkResult pr = filter_wsi_result(d.locked_queue_present(queue, &pi), false);
+                    if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
+                        fps_out_cnt++;
+                        interp_presented++;
+                    } else {
+                        if (pr == VK_ERROR_DEVICE_LOST) {
+                            return pr;
                         }
+                        (void)drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+                        (void)d.locked_queue_wait_idle(queue);
+                        if (!retire_and_replace_wsi_sem(d, sem_present[psem_slot])) usable = false;
+                        if (is_last_direct) {
+                            if (!recreate_semaphore(d, sem_present[direct_psem_slot])) usable = false;
+                            direct_real_present_sem = VK_NULL_HANDLE;
+                        } else if (last_chain_idx < sem_chain.size()) {
+                            if (!recreate_semaphore(d, sem_chain[last_chain_idx])) usable = false;
+                        }
+                        last_chain_sem = VK_NULL_HANDLE;
+                        last_chain_idx = UINT32_MAX;
+                        if (signal_present_fences(d, queue, orig_info, consumed_wait_sems, false)) mark_wait_consumed();
                         return pr;
                     }
-                    break;
                 }
             }
         }
@@ -4086,7 +5170,7 @@ struct SwapchainState {
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
             };
             d.CmdPipelineBarrier(cmd_real,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, br_pre);
 
             d.CmdBlitImage(cmd_real, src_imgs[real_src_slot].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -4095,7 +5179,7 @@ struct SwapchainState {
             VkImageMemoryBarrier br_post[2] = {
                 mk_barrier(src_imgs[real_src_slot].image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
-                mk_barrier(sc_img, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
+                mk_barrier(sc_img, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
             };
             d.CmdPipelineBarrier(cmd_real, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -4115,52 +5199,68 @@ struct SwapchainState {
             sub.pCommandBuffers = &cmd_real;
             sub.signalSemaphoreCount = 1;
             sub.pSignalSemaphores = &psem;
-            VkResult rsub_res = d.QueueSubmit(queue, 1, &sub, fence_present);
+            VkResult rsub_res = d.locked_queue_submit(queue, 1, &sub, fence_present);
             if (rsub_res == VK_SUCCESS) {
                 present_fence_submitted = true;
                 real_wait_sem = psem;
                 real_psem_slot = psem_slot;
             } else {
-                d.QueueWaitIdle(queue);
+                if (rsub_res == VK_ERROR_DEVICE_LOST) {
+                    usable = false;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                (void)drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+                (void)d.locked_queue_wait_idle(queue);
                 if (last_chain_idx < sem_chain.size() && !recreate_semaphore(d, sem_chain[last_chain_idx])) {
                     usable = false;
                 }
-                if (virtual_sr) {
-                    if (rsub_res != VK_ERROR_DEVICE_LOST) {
-                        (void)signal_present_fences(d, queue, orig_info, true, false);
-                        return VK_ERROR_OUT_OF_DATE_KHR;
-                    }
-                    return VK_ERROR_DEVICE_LOST;
-                }
+                if (signal_present_fences(d, queue, orig_info, consumed_wait_sems, false)) mark_wait_consumed();
+                return VK_ERROR_OUT_OF_DATE_KHR;
             }
         }
 
-        PresentPNextPatcher fg_pnext;
-        const bool force_fifo = (cfg.present_mode == allyfg::PresentModeCfg::Fifo && fifo_mode_allowed);
-        VkPresentInfoKHR final_pi{};
-        final_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        final_pi.pNext = fg_pnext.build(orig_info->pNext, force_fifo, virtual_sr);
-        final_pi.waitSemaphoreCount = real_wait_sem ? 1u : 0u;
-        final_pi.pWaitSemaphores = real_wait_sem ? &real_wait_sem : nullptr;
-        final_pi.swapchainCount = 1;
-        final_pi.pSwapchains = &swapchain;
-        final_pi.pImageIndices = &image_idx;
-        VkResult raw_final = d.QueuePresentKHR(queue, &final_pi);
-        VkResult norm_final = is_synthetic_virtual_sr_mismatch(raw_final) ? VK_SUCCESS : raw_final;
-        if (norm_final < 0 && norm_final != VK_ERROR_DEVICE_LOST) {
-            d.QueueWaitIdle(queue);
-            if (real_psem_slot < sem_present.size()) {
-                if (!recreate_semaphore(d, sem_present[real_psem_slot])) usable = false;
+        // If cmd_cap(k) was deferred past up_cb(k-1)+cmd_interp+cmd_real (Virtual SR+FG async),
+        // submit it right now BEFORE presenting real so orig_info->pWaitSemaphores is consumed
+        // while frame k-1's entire compute+blit pipeline runs head-of-line ahead of frame k's render!
+        // Signal cap_done_sem and wait on it in QueuePresentKHR so neither lr_imgs[image_idx] nor
+        // VkSwapchainPresentFenceInfoEXT can retire before cmd_cap(k) finishes reading lr_imgs[image_idx]!
+        VkSemaphore cap_done_sem = VK_NULL_HANDLE;
+        size_t cap_done_psem_slot = SIZE_MAX;
+        if (defer_cap_after_composite && !cap_submitted) {
+            cap_done_psem_slot = psem_cursor;
+            cap_done_sem = next_present_sem();
+            VkResult cap_res = submit_fg_capture(cap_done_sem);
+            if (cap_res != VK_SUCCESS) {
+                if (cap_res != VK_ERROR_DEVICE_LOST) {
+                    (void)drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+                    (void)d.locked_queue_wait_idle(queue);
+                    if (real_psem_slot < sem_present.size()) {
+                        if (!recreate_semaphore(d, sem_present[real_psem_slot])) usable = false;
+                    }
+                    if (signal_present_fences(d, queue, orig_info, false, false)) mark_wait_consumed();
+                    return VK_ERROR_OUT_OF_DATE_KHR;
+                }
+                return VK_ERROR_DEVICE_LOST;
             }
-            (void)signal_present_fences(d, queue, orig_info, true, true);
         }
-        VkResult final_res = filter_wsi_result(norm_final, need_recreate, orig_info->pNext);
-        if (final_res == VK_SUCCESS || final_res == VK_SUBOPTIMAL_KHR) {
-            fps_out_cnt++;
+
+        frame_seq++;
+
+        if (!usable) {
+            (void)drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+            (void)d.locked_queue_wait_idle(queue);
+            if (real_psem_slot < sem_present.size()) {
+                (void)recreate_semaphore(d, sem_present[real_psem_slot]);
+            }
+            if (cap_done_psem_slot < sem_present.size()) {
+                (void)recreate_semaphore(d, sem_present[cap_done_psem_slot]);
+            }
+            if (signal_present_fences(d, queue, orig_info, consumed_wait_sems, false)) mark_wait_consumed();
+            return VK_ERROR_OUT_OF_DATE_KHR;
         }
-        // Kick background NPU feeder AFTER GPU work for k-1 is submitted & presented,
-        // so fence_captures[cap_cur] signals in parallel with GPU composite and NPU runs while game renders k+1!
-        if (pending_feeder_kick && (final_res == VK_SUCCESS || final_res == VK_SUBOPTIMAL_KHR)) {
+
+        auto kick_fg_feeder = [&]() {
+            if (!pending_feeder_kick) return;
             ensure_feeder_started();
             {
                 std::lock_guard<std::mutex> lk(feeder_mu);
@@ -4169,6 +5269,59 @@ struct SwapchainState {
                 feeder_has_result = false;
             }
             feeder_cv.notify_one();
+        };
+
+        if (use_paced_burst && interp_presented > 0) {
+            // Schedule real frame evenly at t_burst + interp_presented * slot_ns on the paced presenter thread!
+            real_paced.queue = queue;
+            real_paced.img_idx = image_idx;
+            real_paced.wait_sem = real_wait_sem;
+            real_paced.psem_slot = real_psem_slot;
+            real_paced.wait_sem2 = cap_done_sem;
+            real_paced.psem_slot2 = cap_done_psem_slot;
+            real_paced.is_real = true;
+            real_paced.target_tp = t_burst + std::chrono::duration_cast<Clock::duration>(
+                std::chrono::nanoseconds(static_cast<int64_t>(slot_ns * static_cast<double>(interp_presented))));
+            ensure_pacer_started();
+            {
+                std::lock_guard<std::mutex> plk(pacer_mu);
+                pacer_queue.push_back(real_paced);
+            }
+            pacer_cv.notify_one();
+            kick_fg_feeder();
+            return VK_SUCCESS;
+        }
+
+        VkSemaphore final_wsems[2];
+        uint32_t final_wcnt = 0;
+        if (real_wait_sem) final_wsems[final_wcnt++] = real_wait_sem;
+        if (cap_done_sem)  final_wsems[final_wcnt++] = cap_done_sem;
+
+        PresentPNextPatcher fg_pnext;
+        VkPresentInfoKHR final_pi{};
+        final_pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        final_pi.pNext = fg_pnext.build(orig_info->pNext, force_fifo, virtual_sr, inject_fifo);
+        final_pi.waitSemaphoreCount = final_wcnt;
+        final_pi.pWaitSemaphores = (final_wcnt > 0) ? final_wsems : nullptr;
+        final_pi.swapchainCount = 1;
+        final_pi.pSwapchains = &swapchain;
+        final_pi.pImageIndices = &image_idx;
+        VkResult raw_final = d.locked_queue_present(queue, &final_pi);
+        VkResult norm_final = is_synthetic_virtual_sr_mismatch(raw_final) ? VK_SUCCESS : raw_final;
+        if (norm_final < 0 && norm_final != VK_ERROR_DEVICE_LOST) {
+            (void)d.locked_queue_wait_idle(queue);
+            // Retire WSI wait semaphores safely until after vkDestroySwapchainKHR; downstream WSI owns present fences.
+            if (real_psem_slot < sem_present.size()) {
+                if (!retire_and_replace_wsi_sem(d, sem_present[real_psem_slot])) usable = false;
+            }
+            if (cap_done_psem_slot < sem_present.size()) {
+                if (!retire_and_replace_wsi_sem(d, sem_present[cap_done_psem_slot])) usable = false;
+            }
+        }
+        VkResult final_res = filter_wsi_result(norm_final, need_recreate, orig_info->pNext);
+        if (final_res == VK_SUCCESS || final_res == VK_SUBOPTIMAL_KHR) {
+            fps_out_cnt++;
+            kick_fg_feeder();
         }
         return final_res;
     }
@@ -4382,6 +5535,9 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateDevice(
     LOAD_DEV(DeviceWaitIdle);
     LOAD_DEV(QueueWaitIdle);
     LOAD_DEV(QueueSubmit);
+    LOAD_DEV(QueueSubmit2);
+    LOAD_DEV(QueueSubmit2KHR);
+    LOAD_DEV(QueueBindSparse);
     LOAD_DEV(QueuePresentKHR);
     LOAD_DEV(CreateSwapchainKHR);
     LOAD_DEV(DestroySwapchainKHR);
@@ -4546,6 +5702,150 @@ VKAPI_ATTR void VKAPI_CALL ally_vkGetDeviceQueue2(VkDevice device, const VkDevic
     }
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueueSubmit(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
+    if (queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<DeviceData> d;
+    {
+        auto& g = gs();
+        std::lock_guard<std::mutex> lk(g.mu);
+        auto qit = g.queues.find(queue);
+        if (qit != g.queues.end() && qit->second.device != VK_NULL_HANDLE) {
+            auto it = g.devices.find(dispatch_key(qit->second.device));
+            if (it != g.devices.end()) d = it->second;
+        }
+        if (!d) {
+            auto it = g.devices.find(dispatch_key(queue));
+            if (it != g.devices.end()) d = it->second;
+        }
+    }
+    if (!d || !d->QueueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    auto qm = d->get_queue_mutex(queue);
+    std::lock_guard<std::mutex> qlk(*qm);
+    return d->QueueSubmit(queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueueSubmit2(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    if (queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<DeviceData> d;
+    {
+        auto& g = gs();
+        std::lock_guard<std::mutex> lk(g.mu);
+        auto qit = g.queues.find(queue);
+        if (qit != g.queues.end() && qit->second.device != VK_NULL_HANDLE) {
+            auto it = g.devices.find(dispatch_key(qit->second.device));
+            if (it != g.devices.end()) d = it->second;
+        }
+        if (!d) {
+            auto it = g.devices.find(dispatch_key(queue));
+            if (it != g.devices.end()) d = it->second;
+        }
+    }
+    if (!d || !d->QueueSubmit2) return VK_ERROR_INITIALIZATION_FAILED;
+    auto qm = d->get_queue_mutex(queue);
+    std::lock_guard<std::mutex> qlk(*qm);
+    return d->QueueSubmit2(queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueueSubmit2KHR(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    if (queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<DeviceData> d;
+    {
+        auto& g = gs();
+        std::lock_guard<std::mutex> lk(g.mu);
+        auto qit = g.queues.find(queue);
+        if (qit != g.queues.end() && qit->second.device != VK_NULL_HANDLE) {
+            auto it = g.devices.find(dispatch_key(qit->second.device));
+            if (it != g.devices.end()) d = it->second;
+        }
+        if (!d) {
+            auto it = g.devices.find(dispatch_key(queue));
+            if (it != g.devices.end()) d = it->second;
+        }
+    }
+    if (!d || !d->QueueSubmit2KHR) return VK_ERROR_INITIALIZATION_FAILED;
+    auto qm = d->get_queue_mutex(queue);
+    std::lock_guard<std::mutex> qlk(*qm);
+    return d->QueueSubmit2KHR(queue, submitCount, pSubmits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueueBindSparse(
+        VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence) {
+    if (queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<DeviceData> d;
+    {
+        auto& g = gs();
+        std::lock_guard<std::mutex> lk(g.mu);
+        auto qit = g.queues.find(queue);
+        if (qit != g.queues.end() && qit->second.device != VK_NULL_HANDLE) {
+            auto it = g.devices.find(dispatch_key(qit->second.device));
+            if (it != g.devices.end()) d = it->second;
+        }
+        if (!d) {
+            auto it = g.devices.find(dispatch_key(queue));
+            if (it != g.devices.end()) d = it->second;
+        }
+    }
+    if (!d || !d->QueueBindSparse) return VK_ERROR_INITIALIZATION_FAILED;
+    auto qm = d->get_queue_mutex(queue);
+    std::lock_guard<std::mutex> qlk(*qm);
+    return d->QueueBindSparse(queue, bindInfoCount, pBindInfo, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueueWaitIdle(VkQueue queue) {
+    if (queue == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<DeviceData> d;
+    std::vector<std::shared_ptr<SwapchainState>> scs;
+    {
+        auto& g = gs();
+        std::lock_guard<std::mutex> lk(g.mu);
+        auto qit = g.queues.find(queue);
+        if (qit != g.queues.end() && qit->second.device != VK_NULL_HANDLE) {
+            auto it = g.devices.find(dispatch_key(qit->second.device));
+            if (it != g.devices.end()) d = it->second;
+        }
+        if (!d) {
+            auto it = g.devices.find(dispatch_key(queue));
+            if (it != g.devices.end()) d = it->second;
+        }
+        if (d) {
+            for (const auto& kv : g.swapchains) {
+                if (kv.second && kv.second->dev == d) scs.push_back(kv.second);
+            }
+        }
+    }
+    // Flush any queued paced presents targeting this queue BEFORE calling QueueWaitIdle
+    for (auto& sc : scs) {
+        (void)sc->drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false, queue);
+    }
+    if (!d || !d->QueueWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    return d->locked_queue_wait_idle(queue);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ally_vkDeviceWaitIdle(VkDevice device) {
+    if (device == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    std::shared_ptr<DeviceData> d;
+    std::vector<std::shared_ptr<SwapchainState>> scs;
+    {
+        auto& g = gs();
+        std::lock_guard<std::mutex> lk(g.mu);
+        auto it = g.devices.find(dispatch_key(device));
+        if (it != g.devices.end()) d = it->second;
+        if (d) {
+            for (const auto& kv : g.swapchains) {
+                if (kv.second && kv.second->dev == d) scs.push_back(kv.second);
+            }
+        }
+    }
+    for (auto& sc : scs) {
+        (void)sc->drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+    }
+    if (!d || !d->DeviceWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    return d->DeviceWaitIdle(device);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         VkDevice device,
         const VkSwapchainCreateInfoKHR* pCreateInfo,
@@ -4553,6 +5853,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         VkSwapchainKHR* pSwapchain) {
     if (device == VK_NULL_HANDLE || !pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
     std::shared_ptr<DeviceData> d;
+    std::shared_ptr<SwapchainState> old_st;
     ProcessIdentity proc;
     {
         auto& g = gs();
@@ -4561,14 +5862,20 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         if (it == g.devices.end()) return VK_ERROR_INITIALIZATION_FAILED;
         d = it->second;
         proc = g.proc;
-        // Mark oldSwapchain retired without destroying its virtual LR images yet;
-        // games like DXVK destroy old VkImageViews right before vkDestroySwapchainKHR.
+        // Look up oldSwapchain without marking it retired until AFTER drain_pacer() finishes flushing
+        // queued paced presents (otherwise Gamescope WSI synthetic OUT_OF_DATE on an in-flight present
+        // fence would look like a real rejection and trigger VUID-vkQueueSubmit-fence-00064!).
         if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
             auto oit = g.swapchains.find(pCreateInfo->oldSwapchain);
             if (oit != g.swapchains.end()) {
-                oit->second->retired.store(true, std::memory_order_release);
+                old_st = oit->second;
             }
         }
+    }
+    // Flush any queued paced presents on oldSwapchain BEFORE retiring it in CreateSwapchainKHR
+    if (old_st) {
+        (void)old_st->drain_pacer(/*flush_now=*/true, /*recreate_sems=*/false);
+        old_st->retired.store(true, std::memory_order_release);
     }
 
     if (!d->CreateSwapchainKHR) return VK_ERROR_INITIALIZATION_FAILED;
@@ -4604,7 +5911,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
                 VkSurfaceCapabilitiesKHR caps{};
                 if (d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physdev, pCreateInfo->surface, &caps) == VK_SUCCESS) {
                     max_ext = caps.maxImageExtent;
-                    min_imgs = std::max(1u, caps.minImageCount);
+                    min_imgs = std::max(std::max(1u, caps.minImageCount), pCreateInfo->minImageCount);
                 }
             }
             auto st = std::make_shared<SwapchainState>(
@@ -4613,6 +5920,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
                 lr_ext, lr_ext, max_ext, min_imgs,
                 false, false, win_xid, gs_x11_surface,
                 false, false, true,
+                false, pCreateInfo->presentMode,
                 std::vector<VkImage>{}, std::vector<GpuImage>{}, proc);
             auto& g = gs();
             std::lock_guard<std::mutex> lk(g.mu);
@@ -4644,6 +5952,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
     VkSwapchainCreateInfoKHR mod = *pCreateInfo;
     bool try_virtual_sr = false;
     bool try_fg = false;
+    bool forced_fifo = false;
     bool sr_create_failed = false;
     bool sr_deferred_non_bypass = false;
     bool fg_create_failed = false;
@@ -4654,26 +5963,11 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         VkSurfaceCapabilitiesKHR caps{};
         if (d->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physdev, mod.surface, &caps) == VK_SUCCESS) {
             max_ext = caps.maxImageExtent;
-            min_imgs = std::max(1u, caps.minImageCount);
+            min_imgs = std::max(std::max(1u, caps.minImageCount), pCreateInfo->minImageCount);
             const VkImageUsageFlags fg_req = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             const VkImageUsageFlags sr_req = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-            if (want_fg) {
-                if ((caps.supportedUsageFlags & fg_req) == fg_req) {
-                    mod.imageUsage |= fg_req;
-                    // Reserve extra images for 2x/3x/4x live switching, capped at 8 (matching lsfg-vk / openfg)
-                    uint32_t want = mod.minImageCount + 3u;
-                    uint32_t cap = (caps.maxImageCount > 0) ? std::min(caps.maxImageCount, 8u) : 8u;
-                    if (want > cap) want = cap;
-                    mod.minImageCount = std::max(mod.minImageCount, want);
-                    if (cfg.present_mode == allyfg::PresentModeCfg::Fifo && fifo_ok) {
-                        mod.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-                    }
-                    try_fg = true;
-                } else {
-                    fg_create_failed = true;
-                }
-            }
+            // Evaluate SR first so we know final hr_ext before checking FG minimum resolution (512x288)
             if (want_sr) {
                 if (!d->is_sr_disabled(pCreateInfo->surface)
                     && (caps.supportedUsageFlags & sr_req) == sr_req) {
@@ -4701,6 +5995,24 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
                     sr_create_failed = true;
                 }
             }
+            const bool fg_geom_ok = (hr_ext.width >= allyfg::MAX_ENC_W && hr_ext.height >= allyfg::MAX_ENC_H);
+            if (want_fg && fg_geom_ok) {
+                if ((caps.supportedUsageFlags & fg_req) == fg_req) {
+                    mod.imageUsage |= fg_req;
+                    // Reserve extra images for 2x/3x/4x live switching, capped at 8 (matching lsfg-vk / openfg)
+                    uint32_t want = mod.minImageCount + 3u;
+                    uint32_t cap = (caps.maxImageCount > 0) ? std::min(caps.maxImageCount, 8u) : 8u;
+                    if (want > cap) want = cap;
+                    mod.minImageCount = std::max(mod.minImageCount, want);
+                    if (cfg.present_mode == allyfg::PresentModeCfg::Fifo && fifo_ok) {
+                        mod.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+                        forced_fifo = true;
+                    }
+                    try_fg = true;
+                } else {
+                    fg_create_failed = true;
+                }
+            }
         }
     } else {
         if (want_fg) fg_create_failed = true;
@@ -4715,9 +6027,11 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         mod.oldSwapchain = VK_NULL_HANDLE;
         mod.imageExtent = lr_ext;
         hr_ext = lr_ext;
-        if (try_fg) {
+        if (try_fg && lr_ext.width >= allyfg::MAX_ENC_W && lr_ext.height >= allyfg::MAX_ENC_H) {
             res = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
         } else {
+            try_fg = false;
+            forced_fifo = false;
             VkSwapchainCreateInfoKHR orig_retry = *pCreateInfo;
             orig_retry.oldSwapchain = VK_NULL_HANDLE;
             res = d->CreateSwapchainKHR(device, &orig_retry, pAllocator, pSwapchain);
@@ -4727,6 +6041,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         // Fallback 2: retry unmodified createInfo (with null oldSwapchain) if bumped imageCount/usage was rejected
         try_virtual_sr = false;
         try_fg = false;
+        forced_fifo = false;
         if (want_fg) fg_create_failed = true;
         if (want_sr) sr_create_failed = true;
         hr_ext = lr_ext;
@@ -4750,10 +6065,21 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         } else {
             sr_create_failed = true;
         }
-        VkResult r2;
-        if (try_fg) {
+        VkResult r2 = VK_ERROR_INITIALIZATION_FAILED;
+        if (try_fg && lr_ext.width >= allyfg::MAX_ENC_W && lr_ext.height >= allyfg::MAX_ENC_H) {
             r2 = d->CreateSwapchainKHR(device, &mod, pAllocator, pSwapchain);
+            if (r2 != VK_SUCCESS) {
+                // Fallback 2: unmodified createInfo if bumped FG imageCount/usage was rejected at LR
+                try_fg = false;
+                forced_fifo = false;
+                fg_create_failed = true;
+                VkSwapchainCreateInfoKHR orig_retry = *pCreateInfo;
+                orig_retry.oldSwapchain = VK_NULL_HANDLE;
+                r2 = d->CreateSwapchainKHR(device, &orig_retry, pAllocator, pSwapchain);
+            }
         } else {
+            try_fg = false;
+            forced_fifo = false;
             VkSwapchainCreateInfoKHR orig_retry = *pCreateInfo;
             orig_retry.oldSwapchain = VK_NULL_HANDLE;
             r2 = d->CreateSwapchainKHR(device, &orig_retry, pAllocator, pSwapchain);
@@ -4783,32 +6109,39 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         if (imgs.empty()) {
             if (try_virtual_sr) {
                 try_fg = false;
+                forced_fifo = false;
                 if (want_fg) fg_create_failed = true;
                 VkResult r2 = fallback_hr_to_lr();
                 if (r2 != VK_SUCCESS) return r2;
             } else {
                 try_fg = false;
+                forced_fifo = false;
                 if (want_fg) fg_create_failed = true;
             }
         } else if (try_virtual_sr) {
-            // Forward VkImageFormatListCreateInfo if game requested mutable swapchain formats (DXVK/vkd3d-proton!)
-            VkImageFormatListCreateInfo fmt_list{};
-            const void* lr_pnext = nullptr;
+            // Forward VkImageFormatListCreateInfo if game requested mutable swapchain formats (DXVK/vkd3d-proton!),
+            // and also add paired *_UNORM format when sc_format is *_SRGB so sr_upscale.comp samples perceptual sRGB!
+            VkImageFormatListCreateInfo orig_fmt_list{};
+            const void* orig_lr_pnext = nullptr;
+            std::vector<VkFormat> unorm_fmt_vec;
             auto* pn = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
             while (pn) {
                 if (pn->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
                     auto* src_fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(pn);
-                    fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
-                    fmt_list.pNext = nullptr;
-                    fmt_list.viewFormatCount = src_fl->viewFormatCount;
-                    fmt_list.pViewFormats = src_fl->pViewFormats;
-                    lr_pnext = &fmt_list;
+                    orig_fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+                    orig_fmt_list.pNext = nullptr;
+                    orig_fmt_list.viewFormatCount = src_fl->viewFormatCount;
+                    orig_fmt_list.pViewFormats = src_fl->pViewFormats;
+                    orig_lr_pnext = &orig_fmt_list;
+                    for (uint32_t fi = 0; fi < src_fl->viewFormatCount && src_fl->pViewFormats; ++fi) {
+                        unorm_fmt_vec.push_back(src_fl->pViewFormats[fi]);
+                    }
                     break;
                 }
                 pn = pn->pNext;
             }
             const bool is_mutable = (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0;
-            VkImageCreateFlags lr_flags = is_mutable
+            VkImageCreateFlags orig_lr_flags = is_mutable
                 ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
                 : 0u;
             VkImageUsageFlags lr_usage = pCreateInfo->imageUsage
@@ -4816,16 +6149,45 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
                 | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             // When EXTENDED_USAGE is set, constrain our internal sampler view strictly to SAMPLED_BIT
             // so sRGB base formats with STORAGE_BIT on the image never violate Vulkan imageView rules.
-            VkImageUsageFlags lr_view_usage = is_mutable ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u;
+            VkImageUsageFlags orig_lr_view_usage = is_mutable ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_SAMPLED_BIT) : 0u;
+
+            const VkFormat unorm_fmt = srgb_to_unorm_format(pCreateInfo->imageFormat);
+            VkImageFormatListCreateInfo unorm_fmt_list{};
+            VkImageCreateFlags unorm_lr_flags = orig_lr_flags | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            if (unorm_fmt != VK_FORMAT_UNDEFINED) {
+                auto add_uniq = [&](VkFormat f) {
+                    if (std::find(unorm_fmt_vec.begin(), unorm_fmt_vec.end(), f) == unorm_fmt_vec.end()) {
+                        unorm_fmt_vec.push_back(f);
+                    }
+                };
+                add_uniq(pCreateInfo->imageFormat);
+                add_uniq(unorm_fmt);
+                unorm_fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+                unorm_fmt_list.pNext = nullptr;
+                unorm_fmt_list.viewFormatCount = static_cast<uint32_t>(unorm_fmt_vec.size());
+                unorm_fmt_list.pViewFormats = unorm_fmt_vec.data();
+            }
 
             v_lr_imgs.resize(imgs.size());
             bool all_ok = true;
             for (size_t i = 0; i < imgs.size(); ++i) {
-                if (!v_lr_imgs[i].create(*d, lr_ext.width, lr_ext.height, pCreateInfo->imageFormat,
-                                         lr_usage, lr_flags, lr_pnext, lr_view_usage,
-                                         pCreateInfo->imageSharingMode,
-                                         pCreateInfo->queueFamilyIndexCount,
-                                         pCreateInfo->pQueueFamilyIndices)) {
+                bool created = false;
+                if (unorm_fmt != VK_FORMAT_UNDEFINED) {
+                    created = v_lr_imgs[i].create(*d, lr_ext.width, lr_ext.height, pCreateInfo->imageFormat,
+                                                  lr_usage, unorm_lr_flags, &unorm_fmt_list, orig_lr_view_usage,
+                                                  pCreateInfo->imageSharingMode,
+                                                  pCreateInfo->queueFamilyIndexCount,
+                                                  pCreateInfo->pQueueFamilyIndices,
+                                                  unorm_fmt);
+                }
+                if (!created) {
+                    created = v_lr_imgs[i].create(*d, lr_ext.width, lr_ext.height, pCreateInfo->imageFormat,
+                                                  lr_usage, orig_lr_flags, orig_lr_pnext, orig_lr_view_usage,
+                                                  pCreateInfo->imageSharingMode,
+                                                  pCreateInfo->queueFamilyIndexCount,
+                                                  pCreateInfo->pQueueFamilyIndices);
+                }
+                if (!created) {
                     all_ok = false;
                     break;
                 }
@@ -4843,10 +6205,12 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
                         if (d->GetSwapchainImagesKHR(device, *pSwapchain, &cnt2, imgs.data()) != VK_SUCCESS) {
                             imgs.clear();
                             try_fg = false;
+                            forced_fifo = false;
                             fg_create_failed = true;
                         }
                     } else {
                         try_fg = false;
+                        forced_fifo = false;
                         fg_create_failed = true;
                     }
                 }
@@ -4860,6 +6224,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkCreateSwapchainKHR(
         hr_ext, lr_ext, max_ext, min_imgs,
         sr_create_failed, sr_deferred_non_bypass, win_xid, gs_x11_surface,
         try_fg, fg_create_failed, fifo_ok,
+        forced_fifo, pCreateInfo->presentMode,
         std::move(imgs), std::move(v_lr_imgs), proc);
     auto& g = gs();
     std::lock_guard<std::mutex> lk(g.mu);
@@ -5086,10 +6451,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
             return r;
         }
     } else {
-        // Multi-swapchain present: if any swapchain uses virtual_sr, fan out wait semaphores
+        // Multi-swapchain present: if any swapchain uses virtual_sr or active FG, fan out wait semaphores
         // and slice per-swapchain pNext entries so every swapchain synchronizes & signals fences properly.
         std::vector<std::shared_ptr<SwapchainState>> states(pPresentInfo->swapchainCount);
-        bool any_virtual = false;
+        bool any_hooked = false;
         uint32_t qf = UINT32_MAX;
         std::shared_ptr<DeviceData> d;
         {
@@ -5099,7 +6464,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
                 auto sit = g.swapchains.find(pPresentInfo->pSwapchains[i]);
                 if (sit != g.swapchains.end()) {
                     states[i] = sit->second;
-                    if (states[i]->virtual_sr) any_virtual = true;
+                    if (states[i]->virtual_sr || states[i]->sc_fg_ready) any_hooked = true;
                 }
             }
             auto qit = g.queues.find(queue);
@@ -5113,7 +6478,26 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
                 if (it != g.devices.end()) d = it->second;
             }
         }
-        if (any_virtual) {
+        // Even if every swapchain started passively (FG & Upscaling OFF), poll config throttled
+        // so enabling FG or Upscaling live mid-game triggers a clean recreate!
+        if (!any_hooked) {
+            for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
+                if (states[i]) {
+                    std::lock_guard<std::mutex> slk(states[i]->mu);
+                    if (states[i]->cfg_watch.poll_reload_throttled(150)) {
+                        states[i]->live_recreate_sent = false;
+                        states[i]->recreate_retry_frames = 0;
+                        states[i]->recreate_retry_count = 0;
+                    }
+                    const allyfg::Config c = states[i]->cfg_watch.get();
+                    if (c.enabled || c.upscale_enabled) {
+                        any_hooked = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (any_hooked) {
             std::vector<VkSemaphore> fan_sems;
             std::vector<size_t> fan_slots;
             bool fanned_out = false;
@@ -5127,7 +6511,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
                 fsub.pWaitDstStageMask = wstages.data();
                 fsub.signalSemaphoreCount = static_cast<uint32_t>(fan_sems.size());
                 fsub.pSignalSemaphores = fan_sems.data();
-                VkResult fsub_res = d->QueueSubmit(queue, 1, &fsub, VK_NULL_HANDLE);
+                VkResult fsub_res = d->locked_queue_submit(queue, 1, &fsub, VK_NULL_HANDLE);
                 if (fsub_res == VK_SUCCESS) {
                     fanned_out = true;
                 } else if (fsub_res == VK_ERROR_DEVICE_LOST) {
@@ -5140,9 +6524,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
                 }
             }
 
-            if (!fanned_out && pPresentInfo->waitSemaphoreCount > 0 && d && d->DeviceWaitIdle) {
-                // Ensure cross-queue render work has completed before swapchains i >= 1 read images without wait sems
-                d->DeviceWaitIdle(d->device);
+            // NEVER call vkDeviceWaitIdle in QueuePresentKHR (races concurrent app queues);
+            // fall back cleanly to waiting only on this present queue if fanout semaphore alloc failed.
+            if (!fanned_out && pPresentInfo->waitSemaphoreCount > 0 && d && d->QueueWaitIdle) {
+                (void)d->locked_queue_wait_idle(queue);
             }
 
             std::vector<bool> fan_failed(pPresentInfo->swapchainCount, false);
@@ -5168,7 +6553,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
                 if (states[i]) {
                     r = states[i]->present(queue, qf, &sub_pi, pPresentInfo->pImageIndices[i], &wait_consumed);
                 } else if (d && d->QueuePresentKHR) {
-                    r = d->QueuePresentKHR(queue, &sub_pi);
+                    r = d->locked_queue_present(queue, &sub_pi);
                     wait_consumed = (r >= 0);
                 }
                 if (pPresentInfo->pResults) pPresentInfo->pResults[i] = r;
@@ -5183,13 +6568,13 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
                 }
             }
             if (fanned_out && d) {
-                if (any_fan_failed) {
-                    if (d->QueueWaitIdle) d->QueueWaitIdle(queue);
+                if (any_fan_failed && worst != VK_ERROR_DEVICE_LOST) {
+                    (void)d->locked_queue_wait_idle(queue);
                     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
                         if (fan_failed[i]) d->recreate_fanout_sem(fan_slots[i]);
                     }
-                } else if (pPresentInfo->swapchainCount > DeviceData::FANOUT_SEM_RING / 4 && d->QueueWaitIdle) {
-                    d->QueueWaitIdle(queue);
+                } else if (pPresentInfo->swapchainCount > DeviceData::FANOUT_SEM_RING / 4 && worst != VK_ERROR_DEVICE_LOST) {
+                    (void)d->locked_queue_wait_idle(queue);
                 }
             }
             return worst;
@@ -5209,7 +6594,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ally_vkQueuePresentKHR(VkQueue queue, const VkPre
             if (it != g.devices.end()) d = it->second;
         }
     }
-    if (d && d->QueuePresentKHR) return d->QueuePresentKHR(queue, pPresentInfo);
+    if (d && d->QueuePresentKHR) return d->locked_queue_present(queue, pPresentInfo);
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
@@ -5284,6 +6669,12 @@ VKAPI_ATTR void VKAPI_CALL ally_vkDestroySurfaceKHR(
 PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     if (std::strcmp(pName, "vkGetDeviceQueue") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue);
     if (std::strcmp(pName, "vkGetDeviceQueue2") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetDeviceQueue2);
+    if (std::strcmp(pName, "vkQueueSubmit") == 0)           return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueueSubmit);
+    if (std::strcmp(pName, "vkQueueSubmit2") == 0)          return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueueSubmit2);
+    if (std::strcmp(pName, "vkQueueSubmit2KHR") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueueSubmit2KHR);
+    if (std::strcmp(pName, "vkQueueBindSparse") == 0)       return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueueBindSparse);
+    if (std::strcmp(pName, "vkQueueWaitIdle") == 0)         return reinterpret_cast<PFN_vkVoidFunction>(ally_vkQueueWaitIdle);
+    if (std::strcmp(pName, "vkDeviceWaitIdle") == 0)        return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDeviceWaitIdle);
     if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0)    return reinterpret_cast<PFN_vkVoidFunction>(ally_vkCreateSwapchainKHR);
     if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0)   return reinterpret_cast<PFN_vkVoidFunction>(ally_vkDestroySwapchainKHR);
     if (std::strcmp(pName, "vkGetSwapchainImagesKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ally_vkGetSwapchainImagesKHR);

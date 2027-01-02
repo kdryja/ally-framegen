@@ -24,7 +24,9 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
+import zipfile
 
 import decky
 
@@ -117,10 +119,15 @@ def _target_uid():
 
 
 def _runtime_dir():
+    uid = _target_uid()
     env_dir = os.environ.get("XDG_RUNTIME_DIR")
     if env_dir and os.path.isdir(env_dir):
-        return env_dir
-    cand = f"/run/user/{_target_uid()}"
+        try:
+            if os.stat(env_dir).st_uid == uid:
+                return env_dir
+        except OSError:
+            pass
+    cand = f"/run/user/{uid}"
     if os.path.isdir(cand):
         return cand
     return "/tmp"
@@ -321,9 +328,13 @@ def _apply_patch(target, patch):
         target["split_screen"] = False
 
 
-def _copy_if_newer(src, dst, mode):
+def _sync_file_if_changed(src, dst, mode):
+    """Copy src -> dst atomically if dst is missing or differs byte-for-byte.
+
+    Returns (present, changed) where present is True if src exists and changed is True if dst was updated.
+    """
     if not os.path.isfile(src):
-        return False
+        return False, False
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     need = True
     if os.path.isfile(dst):
@@ -337,7 +348,106 @@ def _copy_if_newer(src, dst, mode):
         shutil.copy2(src, tmp)
         os.chmod(tmp, mode)
         os.replace(tmp, dst)
-    return True
+    return True, need
+
+
+def _copy_if_newer(src, dst, mode):
+    present, _ = _sync_file_if_changed(src, dst, mode)
+    return present
+
+
+def _fnv1a_64_file(path):
+    h = 14695981039346656037
+    mask = 0xFFFFFFFFFFFFFFFF
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            for b in chunk:
+                h ^= b
+                h = (h * 1099511628211) & mask
+    return f"{h:016x}"
+
+
+def _safe_extract_zip(zip_path, dst_dir, cancel_event=None):
+    """Pure-Python ZIP extractor with Zip Slip path traversal protection (no `unzip` CLI dependency)."""
+    os.makedirs(dst_dir, exist_ok=True)
+    dst_real = os.path.realpath(dst_dir)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Installation cancelled")
+            name = info.filename
+            if not name or name.startswith("/") or name.startswith("\\"):
+                raise RuntimeError(f"Unsafe absolute path in ZIP: {name}")
+            target = os.path.realpath(os.path.join(dst_real, name))
+            if target != dst_real and not target.startswith(dst_real + os.sep):
+                raise RuntimeError(f"Unsafe path traversal in ZIP: {name}")
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            if target == dst_real:
+                raise RuntimeError(f"Unsafe root file entry in ZIP: {name}")
+            # Skip symlinks inside downloaded archives for safety
+            if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info, "r") as src_f, open(target, "wb") as out_f:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Installation cancelled")
+                    chunk = src_f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+
+
+def _rotate_log_if_large(log_path, max_bytes=2 * 1024 * 1024, keep_bytes=256 * 1024):
+    """Trim daemon log in place when > 2 MB while preserving the most recent 256 KB."""
+    try:
+        st = os.stat(log_path)
+        if st.st_size <= max_bytes:
+            return
+        with open(log_path, "rb") as f:
+            f.seek(max(0, st.st_size - keep_bytes))
+            tail = f.read()
+        nl = tail.find(b"\n")
+        if nl >= 0 and nl + 1 < len(tail):
+            tail = tail[nl + 1:]
+        tmp = log_path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(tail)
+        os.replace(tmp, log_path)
+    except OSError:
+        pass
+
+
+def _daemon_exe_stale(pid, expected_bin=None, proc_root="/proc"):
+    """Return True if running daemon PID points to a deleted or different binary than DAEMON_BIN."""
+    if expected_bin is None:
+        expected_bin = DAEMON_BIN
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 1 or not os.path.isfile(expected_bin):
+        return False
+    exe_link = os.path.join(proc_root, str(pid_int), "exe")
+    try:
+        target = os.readlink(exe_link)
+        if target.endswith(" (deleted)"):
+            return True
+        st_run = os.stat(exe_link)
+        st_bin = os.stat(expected_bin)
+        return (st_run.st_dev, st_run.st_ino) != (st_bin.st_dev, st_bin.st_ino)
+    except OSError:
+        return False
+
+
+def _systemd_quote(arg):
+    escaped = str(arg).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _clean_game_id(game_id):
@@ -389,7 +499,7 @@ def _tar_comp_flags(member_name):
     return ()
 
 
-def _extract_deb_data_tar(deb_path, dst_dir):
+def _extract_deb_data_tar(deb_path, dst_dir, cancel_event=None):
     """Pure-Python Debian .deb (ar) extractor — avoids depending on `ar` (binutils) on Bazzite/SteamOS."""
     raw_name, data_off, size = _find_deb_data_tar_span(deb_path)
     out_path = os.path.join(dst_dir, raw_name)
@@ -398,6 +508,8 @@ def _extract_deb_data_tar(deb_path, dst_dir):
         f.seek(data_off)
         with open(out_path, "wb") as out_f:
             while remaining > 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Installation cancelled")
                 chunk = f.read(min(remaining, 1024 * 1024))
                 if not chunk:
                     raise RuntimeError(f"Truncated {raw_name} in {os.path.basename(deb_path)}")
@@ -477,6 +589,11 @@ def _user_can_rw_device(dev_path, uid=None):
     try:
         pw = pwd.getpwuid(uid)
         user_gids.add(pw.pw_gid)
+        if hasattr(os, "getgrouplist"):
+            try:
+                user_gids.update(os.getgrouplist(pw.pw_name, pw.pw_gid))
+            except OSError:
+                pass
         for gr in grp.getgrall():
             if pw.pw_name in gr.gr_mem:
                 user_gids.add(gr.gr_gid)
@@ -543,6 +660,24 @@ def _cmdline_disables_iommu(cmdline_path="/proc/cmdline"):
     return None
 
 
+def _cmdline_blacklists_amdxdna(cmdline_path="/proc/cmdline"):
+    """Return offending boot token if kernel cmdline blacklists amdxdna."""
+    try:
+        with open(cmdline_path, "r", encoding="utf-8", errors="ignore") as f:
+            toks = f.read().split()
+    except OSError:
+        return None
+    for tok in toks:
+        tl = tok.lower()
+        if tl == "amdxdna.blacklist=1":
+            return tok
+        if tl.startswith(("modprobe.blacklist=", "module_blacklist=", "rd.driver.blacklist=")):
+            mods = [m.strip() for m in tl.split("=", 1)[1].split(",")]
+            if "amdxdna" in mods:
+                return tok
+    return None
+
+
 def _has_amdxdna_module(modules_dir=None, sys_module_dir="/sys/module/amdxdna"):
     """Return True if amdxdna is loaded or available in the running kernel's module tree."""
     if sys_module_dir and os.path.isdir(sys_module_dir):
@@ -573,11 +708,19 @@ def _has_amdxdna_module(modules_dir=None, sys_module_dir="/sys/module/amdxdna"):
     return False
 
 
-def _has_amdnpu_firmware(fw_dir="/usr/lib/firmware/amdnpu"):
-    """Return True if any XDNA 2 NPU firmware (17f0_10 / 17f0_11 / 17f0_12 / 17f0_20) is installed."""
-    if not os.path.isdir(fw_dir):
-        return False
-    return bool(glob.glob(os.path.join(fw_dir, "17f0_*", "npu*.sbin*")))
+def _has_amdnpu_firmware(fw_dir="/usr/lib/firmware/amdnpu", pci_rev=None):
+    """Return True if XDNA 2 NPU firmware (matching pci_rev when known, else any 17f0_*) is installed."""
+    dirs = [fw_dir]
+    if fw_dir == "/usr/lib/firmware/amdnpu" and os.path.isdir("/lib/firmware/amdnpu"):
+        if os.path.realpath("/lib/firmware/amdnpu") != os.path.realpath(fw_dir):
+            dirs.append("/lib/firmware/amdnpu")
+    sub_pat = f"17f0_{pci_rev}" if pci_rev else "17f0_*"
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        if any(os.path.isfile(p) for p in glob.glob(os.path.join(d, sub_pat, "npu*.sbin*"))):
+            return True
+    return False
 
 
 def _accel_node_pci_ids(dev_path, sys_accel_dir="/sys/class/accel"):
@@ -608,6 +751,7 @@ def _detect_npu(
     """Detect AMD XDNA 2 NPU device node + actionable diagnostics across CachyOS, Bazzite, and SteamOS."""
     found_xdna2 = False
     found_xdna1 = False
+    xdna2_rev = None
     if os.path.isdir(pci_dir):
         try:
             for entry in os.listdir(pci_dir):
@@ -623,6 +767,16 @@ def _detect_npu(
                 if vendor == "0x1022":
                     if device == "0x17f0":
                         found_xdna2 = True
+                        rp = os.path.join(pci_dir, entry, "revision")
+                        try:
+                            with open(rp, "r", encoding="utf-8") as rf:
+                                rv = rf.read().strip().lower()
+                            if rv.startswith("0x"):
+                                rv = rv[2:]
+                            if rv and len(rv) <= 4 and all(c in "0123456789abcdef" for c in rv):
+                                xdna2_rev = rv.zfill(2)
+                        except OSError:
+                            pass
                     elif device == "0x1502":
                         found_xdna1 = True
         except OSError:
@@ -665,6 +819,14 @@ def _detect_npu(
                 "status": "blacklisted",
                 "hint": f"XDNA 2 NPU found, but amdxdna is blacklisted in {bl} — remove it & reboot",
             }
+        cmd_bl = _cmdline_blacklists_amdxdna(cmdline_path)
+        if cmd_bl:
+            return {
+                "has_dev": False,
+                "dev": None,
+                "status": "blacklisted",
+                "hint": f"XDNA 2 NPU found, but kernel cmdline sets '{cmd_bl}' — remove it from GRUB & reboot",
+            }
         if not _has_amdxdna_module(modules_dir=modules_dir, sys_module_dir=sys_module_dir):
             return {
                 "has_dev": False,
@@ -680,12 +842,13 @@ def _detect_npu(
                 "status": "iommu_disabled",
                 "hint": f"XDNA 2 NPU found, but boot flag '{iommu_off}' disables it (SteamOS default) — run enable-steamos-npu.sh or swap to iommu=pt & reboot",
             }
-        if not _has_amdnpu_firmware(fw_dir):
+        if not _has_amdnpu_firmware(fw_dir, pci_rev=xdna2_rev):
+            fw_tag = f"17f0_{xdna2_rev}" if xdna2_rev else "17f0_11"
             return {
                 "has_dev": False,
                 "dev": None,
                 "status": "firmware_missing",
-                "hint": "XDNA 2 NPU found, but /usr/lib/firmware/amdnpu/17f0_11 firmware is missing — update linux-firmware & reboot",
+                "hint": f"XDNA 2 NPU found, but /usr/lib/firmware/amdnpu/{fw_tag} firmware is missing — update linux-firmware & reboot",
             }
         return {
             "has_dev": False,
@@ -741,40 +904,92 @@ def _read_proc_memlock_bytes(pid, proc_root="/proc"):
     return None
 
 
+def _pid_is_npud(pid, proc_root="/proc"):
+    """Return True iff pid's /proc/<pid>/cmdline argv[0] basename is exactly 'ally-fg-npud'."""
+    try:
+        pid_int = int(pid)
+        if pid_int <= 1:
+            return False
+        with open(os.path.join(proc_root, str(pid_int), "cmdline"), "rb") as cf:
+            cmd = cf.read()
+        if not cmd:
+            return False
+        argv0 = cmd.split(b"\0", 1)[0]
+        return os.path.basename(argv0) == b"ally-fg-npud"
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+VAIP_CACHE_PREFIXES = ("xdna_vfi_", "xdna_tsr", "xdna_omni_")
+
+
 class Plugin:
     def __init__(self):
         self._proc = None
         self._autostart_task = None
         self._install_task = None
+        self._bench_task = None
+        self._unloading = False
+        self._last_start_error = ""
+        self._last_start_error_ts = 0.0
         self._install_state = {"installing": False, "step": "", "error": ""}
         self._benching = False
         self._bench_result = None
         self._lock = asyncio.Lock()
+        self._daemon_io_lock = threading.Lock()
+
+    def _prune_stale_vaip_cache(self):
+        """Remove stale VAIP cache directories for older model hashes. ONLY call while daemon is stopped."""
+        cache_dir = os.path.join(SHARE_DIR, "cache")
+        if not os.path.isdir(cache_dir):
+            return
+        active_hashes = set()
+        for fn in (XDNA_MODEL_FILE, *SR_MODEL_FILES, OMNI_MODEL_FILE, OMNI_2X_MODEL_FILE, OMNI_1440P_MODEL_FILE):
+            p = os.path.join(MODELS_DIR, fn)
+            if os.path.isfile(p):
+                try:
+                    active_hashes.add(_fnv1a_64_file(p))
+                except OSError:
+                    pass
+        if not active_hashes:
+            return
+        try:
+            for entry in os.listdir(cache_dir):
+                if not entry.startswith(VAIP_CACHE_PREFIXES):
+                    continue
+                if any(h in entry for h in active_hashes):
+                    continue
+                full = os.path.join(cache_dir, entry)
+                try:
+                    if os.path.isdir(full) and not os.path.islink(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        os.unlink(full)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def _sync_bundled_assets(self):
-        _copy_if_newer(os.path.join(BIN_DIR, "libally_fg_vk.so"), LAYER_SO_DST, 0o755)
-        _copy_if_newer(os.path.join(BIN_DIR, "VkLayer_ALLYFG_frame_generation.json"), LAYER_JSON_DST, 0o644)
-        _copy_if_newer(os.path.join(BIN_DIR, "ally-fg-npud"), DAEMON_BIN, 0o755)
-        bundled_xdna = os.path.join(PLUGIN_DIR, "models", XDNA_MODEL_FILE)
-        if os.path.isfile(bundled_xdna):
-            _copy_if_newer(bundled_xdna, os.path.join(MODELS_DIR, XDNA_MODEL_FILE), 0o644)
-        for srf in SR_MODEL_FILES:
-            bundled_sr = os.path.join(PLUGIN_DIR, "models", srf)
-            if os.path.isfile(bundled_sr):
-                _copy_if_newer(bundled_sr, os.path.join(MODELS_DIR, srf), 0o644)
-        bundled_omni = os.path.join(PLUGIN_DIR, "models", OMNI_MODEL_FILE)
-        if os.path.isfile(bundled_omni):
-            _copy_if_newer(bundled_omni, os.path.join(MODELS_DIR, OMNI_MODEL_FILE), 0o644)
-        bundled_omni_2x = os.path.join(PLUGIN_DIR, "models", OMNI_2X_MODEL_FILE)
-        if os.path.isfile(bundled_omni_2x):
-            _copy_if_newer(bundled_omni_2x, os.path.join(MODELS_DIR, OMNI_2X_MODEL_FILE), 0o644)
-        bundled_omni_1440p = os.path.join(PLUGIN_DIR, "models", OMNI_1440P_MODEL_FILE)
-        if os.path.isfile(bundled_omni_1440p):
-            _copy_if_newer(bundled_omni_1440p, os.path.join(MODELS_DIR, OMNI_1440P_MODEL_FILE), 0o644)
+        _, l_so_chg = _sync_file_if_changed(os.path.join(BIN_DIR, "libally_fg_vk.so"), LAYER_SO_DST, 0o755)
+        _, l_js_chg = _sync_file_if_changed(os.path.join(BIN_DIR, "VkLayer_ALLYFG_frame_generation.json"), LAYER_JSON_DST, 0o644)
+        _, daemon_chg = _sync_file_if_changed(os.path.join(BIN_DIR, "ally-fg-npud"), DAEMON_BIN, 0o755)
+        models_chg = False
+        for mfile in (XDNA_MODEL_FILE, *SR_MODEL_FILES, OMNI_MODEL_FILE, OMNI_2X_MODEL_FILE, OMNI_1440P_MODEL_FILE):
+            bundled = os.path.join(PLUGIN_DIR, "models", mfile)
+            if os.path.isfile(bundled):
+                _, chg = _sync_file_if_changed(bundled, os.path.join(MODELS_DIR, mfile), 0o644)
+                if chg:
+                    models_chg = True
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
         self._ensure_ncurses_symlink()
+        return {
+            "daemon_changed": daemon_chg,
+            "models_changed": models_chg,
+            "layer_changed": l_so_chg or l_js_chg,
+        }
 
     def _ensure_ncurses_symlink(self):
         """Ensure runtime/lib/libncurses.so.6 points to a valid host library (Arch /usr/lib vs Fedora/Bazzite /usr/lib64)."""
@@ -785,9 +1000,11 @@ class Plugin:
             return
         sys_nc = _find_system_lib(("libncursesw.so.6", "libncurses.so.6"))
         if sys_nc:
-            if os.path.lexists(lp):
-                os.unlink(lp)
-            os.symlink(sys_nc, lp)
+            tmp_lp = lp + ".tmp"
+            if os.path.lexists(tmp_lp):
+                os.unlink(tmp_lp)
+            os.symlink(sys_nc, tmp_lp)
+            os.replace(tmp_lp, lp)
 
     def _has_runtime(self):
         return (
@@ -823,13 +1040,20 @@ class Plugin:
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
         idle_s = int(settings.get("idle_unload_sec", 30))
         os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
+        exec_cmd = " ".join((
+            _systemd_quote(DAEMON_BIN),
+            "--base", _systemd_quote(SHARE_DIR),
+            "--socket", _systemd_quote(SOCK_PATH),
+            "--stats", _systemd_quote(STATS_PATH),
+            "--idle-unload", str(idle_s),
+        ))
         unit = (
             "[Unit]\n"
             "Description=XDNA Omni AMD XDNA 2 NPU Daemon\n"
             "\n"
             "[Service]\n"
             "Type=simple\n"
-            f"ExecStart={DAEMON_BIN} --base {SHARE_DIR} --socket {SOCK_PATH} --stats {STATS_PATH} --idle-unload {idle_s}\n"
+            f"ExecStart={exec_cmd}\n"
             "Restart=on-failure\n"
             "RestartSec=2\n"
             f"StandardOutput=append:{DAEMON_LOG}\n"
@@ -851,6 +1075,18 @@ class Plugin:
             os.replace(tmp, SERVICE_PATH)
             self._systemctl_user("daemon-reload")
 
+    def _tail_daemon_log_error(self):
+        try:
+            with open(DAEMON_LOG, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                sz = f.tell()
+                f.seek(max(0, sz - 4096))
+                tail = f.read().decode("utf-8", "replace")
+            lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+            return lines[-1][-180:] if lines else ""
+        except OSError:
+            return ""
+
     def _systemctl_user(self, *args):
         try:
             return subprocess.run(
@@ -865,17 +1101,15 @@ class Plugin:
             return None
 
     def _daemon_running(self, query_systemd=False):
-        if self._proc is not None and self._proc.poll() is None:
-            return True, self._proc.pid
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return True, proc.pid
         try:
             with open(STATS_PATH, "r", encoding="utf-8") as f:
                 st = json.load(f)
             pid = int(st.get("pid", 0))
-            if pid > 1 and os.path.exists(f"/proc/{pid}/cmdline"):
-                with open(f"/proc/{pid}/cmdline", "rb") as cf:
-                    cmd = cf.read()
-                if b"ally-fg-npud" in cmd:
-                    return True, pid
+            if _pid_is_npud(pid):
+                return True, pid
         except Exception:
             pass
         if query_systemd:
@@ -892,78 +1126,113 @@ class Plugin:
         return False, 0
 
     def _start_daemon_sync(self):
-        running, pid = self._daemon_running(query_systemd=True)
-        if running:
-            return True, pid
-        if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
-            return False, 0
-        # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK and `render` group
-        # (plugin_loader.service only has 8 MB memlock and no supplementary groups, which breaks amdxdna).
-        self._ensure_systemd_unit()
-        r = self._systemctl_user("start", SERVICE_NAME)
-        if r is not None and r.returncode == 0:
-            for _ in range(25):
-                ok, pid = self._daemon_running(query_systemd=True)
-                if ok:
-                    decky.logger.info(f"Started {SERVICE_NAME} via systemd --user (pid={pid})")
-                    return True, pid
-                time.sleep(0.1)
-            # Do not spawn a duplicate unmanaged daemon when systemd accepted start
-            decky.logger.warning(f"systemd --user accepted start for {SERVICE_NAME}, still starting")
-            return False, 0
-        # Avoid spawning a permanently wedged 8 MB memlock Popen daemon on systemd hosts during cold boot
-        if os.path.isdir("/run/systemd/system"):
-            try:
-                _, hard_ml = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-            except (OSError, ValueError):
-                hard_ml = 0
-            if hard_ml != resource.RLIM_INFINITY and hard_ml < 64 * 1024 * 1024:
-                decky.logger.warning(
-                    f"Skipping direct daemon spawn: systemd --user unavailable and RLIMIT_MEMLOCK hard={hard_ml} (<64 MB)"
-                )
+        with self._daemon_io_lock:
+            if self._unloading:
                 return False, 0
-        # Fallback for non-systemd environments or sessions with sufficient memlock
-        settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
-        idle_s = int(settings.get("idle_unload_sec", 30))
-        with open(DAEMON_LOG, "ab") as log_f:
-            self._proc = subprocess.Popen(
-                [
-                    DAEMON_BIN,
-                    "--base", SHARE_DIR,
-                    "--socket", SOCK_PATH,
-                    "--stats", STATS_PATH,
-                    "--idle-unload", str(idle_s),
-                ],
-                env=_clean_env(),
-                stdout=log_f,
-                stderr=log_f,
-                start_new_session=True,
-            )
-        decky.logger.info(f"Started ally-fg-npud directly (pid={self._proc.pid})")
-        return True, self._proc.pid
+            running, pid = self._daemon_running(query_systemd=True)
+            if running:
+                self._last_start_error = ""
+                self._last_start_error_ts = 0.0
+                return True, pid
+            if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
+                return False, 0
+            os.makedirs(SHARE_DIR, exist_ok=True)
+            _rotate_log_if_large(DAEMON_LOG)
+            # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK and `render` group
+            # (plugin_loader.service only has 8 MB memlock and no supplementary groups, which breaks amdxdna).
+            self._ensure_systemd_unit()
+            if self._unloading:
+                return False, 0
+            r = self._systemctl_user("start", SERVICE_NAME)
+            if r is not None and r.returncode == 0:
+                for _ in range(25):
+                    if self._unloading:
+                        return False, 0
+                    ok, pid = self._daemon_running(query_systemd=True)
+                    if ok:
+                        self._last_start_error = ""
+                        self._last_start_error_ts = 0.0
+                        decky.logger.info(f"Started {SERVICE_NAME} via systemd --user (pid={pid})")
+                        return True, pid
+                    time.sleep(0.1)
+                # Do not spawn a duplicate unmanaged daemon when systemd accepted start
+                tail = self._tail_daemon_log_error()
+                if tail:
+                    self._last_start_error = f"Daemon failed to start: {tail}"
+                    self._last_start_error_ts = time.time()
+                decky.logger.warning(f"systemd --user accepted start for {SERVICE_NAME}, still starting")
+                return False, 0
+            # Avoid spawning a permanently wedged 8 MB memlock Popen daemon on systemd hosts during cold boot
+            if os.path.isdir("/run/systemd/system"):
+                try:
+                    _, hard_ml = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+                except (OSError, ValueError):
+                    hard_ml = 0
+                if hard_ml != resource.RLIM_INFINITY and hard_ml < 64 * 1024 * 1024:
+                    self._last_start_error = "systemd --user unavailable and RLIMIT_MEMLOCK < 64 MB"
+                    self._last_start_error_ts = time.time()
+                    decky.logger.warning(
+                        f"Skipping direct daemon spawn: systemd --user unavailable and RLIMIT_MEMLOCK hard={hard_ml} (<64 MB)"
+                    )
+                    return False, 0
+            if self._unloading:
+                return False, 0
+            # Fallback for non-systemd environments or sessions with sufficient memlock
+            settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+            idle_s = int(settings.get("idle_unload_sec", 30))
+            with open(DAEMON_LOG, "ab") as log_f:
+                proc = subprocess.Popen(
+                    [
+                        DAEMON_BIN,
+                        "--base", SHARE_DIR,
+                        "--socket", SOCK_PATH,
+                        "--stats", STATS_PATH,
+                        "--idle-unload", str(idle_s),
+                    ],
+                    env=_clean_env(),
+                    stdout=log_f,
+                    stderr=log_f,
+                    start_new_session=True,
+                )
+            self._proc = proc
+            self._last_start_error = ""
+            self._last_start_error_ts = 0.0
+            decky.logger.info(f"Started ally-fg-npud directly (pid={proc.pid})")
+            return True, proc.pid
 
     def _stop_daemon_sync(self):
-        self._systemctl_user("stop", SERVICE_NAME)
-        running, pid = self._daemon_running()
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:
+        with self._daemon_io_lock:
+            self._last_start_error = ""
+            self._last_start_error_ts = 0.0
+            self._systemctl_user("stop", SERVICE_NAME)
+            running, pid = self._daemon_running()
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
                 try:
-                    self._proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                self._proc = None
+            elif running and _pid_is_npud(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    for _ in range(20):
+                        if not _pid_is_npud(pid):
+                            break
+                        time.sleep(0.1)
+                    if _pid_is_npud(pid):
+                        os.kill(pid, signal.SIGKILL)
+                        for _ in range(10):
+                            if not _pid_is_npud(pid):
+                                break
+                            time.sleep(0.05)
                 except Exception:
                     pass
-            self._proc = None
-        elif running and pid > 1:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                for _ in range(20):
-                    if not os.path.exists(f"/proc/{pid}"):
-                        break
-                    time.sleep(0.1)
-            except Exception:
-                pass
 
     def _read_stats(self):
         try:
@@ -1002,8 +1271,8 @@ class Plugin:
                 ml_str = f"{ml // (1024 * 1024)} MB" if ml >= 1024 * 1024 else f"{ml // 1024} KB"
                 npu_hint = (
                     f"NPU daemon RLIMIT_MEMLOCK is only {ml_str} (need ≥64 MB for amdxdna DMA). "
-                    "Fix: add '* soft memlock unlimited' and '* hard memlock unlimited' to "
-                    "/etc/security/limits.d/90-ally-fg-memlock.conf and reboot."
+                    "Fix: set LimitMEMLOCK=infinity in /etc/systemd/system/user@.service.d/90-ally-fg-memlock.conf "
+                    "(or '* soft/hard memlock unlimited' in /etc/security/limits.d/90-ally-fg-memlock.conf) and reboot."
                 )
         has_rt = self._has_runtime()
         has_xdna = self._has_xdna_model()
@@ -1014,14 +1283,25 @@ class Plugin:
         has_models = self._has_npu_models()
         raw_stats = self._read_stats()
         if running:
-            stats = raw_stats
+            self._last_start_error = ""
+            self._last_start_error_ts = 0.0
+            raw_pid = raw_stats.get("pid")
+            if raw_pid is None or int(raw_pid or 0) == pid:
+                stats = raw_stats
+            else:
+                stats = {}
         elif (
             raw_stats.get("state") == "error"
             and raw_stats.get("error")
             and (time.time() - int(raw_stats.get("ts", 0))) < 60.0
         ):
             stats = {"state": "error", "error": str(raw_stats["error"])}
+        elif self._last_start_error and (time.time() - self._last_start_error_ts) < 60.0:
+            stats = {"state": "error", "error": self._last_start_error}
         else:
+            if self._last_start_error and (time.time() - self._last_start_error_ts) >= 60.0:
+                self._last_start_error = ""
+                self._last_start_error_ts = 0.0
             stats = {}
         layer_stats = self._read_layer_stats()
         return {
@@ -1059,40 +1339,66 @@ class Plugin:
             "benching": self._benching,
         }
 
-    async def _autostart_daemon(self):
-        """Wait for systemd --user bus on cold boot before starting the NPU daemon."""
+    async def _autostart_daemon(self, force_restart=False, prune_cache=False):
+        """Wait for systemd --user bus on cold boot before starting/restarting the NPU daemon."""
         if os.path.isdir("/run/systemd/system"):
             for _ in range(20):
                 if os.path.exists(os.path.join(_runtime_dir(), "bus")):
                     break
                 await asyncio.sleep(1.0)
         async with self._lock:
-            if self._install_state["installing"] or self._benching:
+            if self._unloading or self._install_state["installing"] or self._benching:
                 return
+            if not (self._has_runtime() and self._has_npu_models()):
+                return
+            if force_restart:
+                running, _ = await asyncio.to_thread(self._daemon_running, True)
+                if running:
+                    decky.logger.info("Restarting running NPU daemon to pick up upgraded binary/models")
+                    await asyncio.to_thread(self._stop_daemon_sync)
+                    if prune_cache:
+                        await asyncio.to_thread(self._prune_stale_vaip_cache)
+                    await asyncio.to_thread(self._start_daemon_sync)
+                    return
+                if prune_cache:
+                    await asyncio.to_thread(self._prune_stale_vaip_cache)
             settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
-            if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
+            if settings.get("autostart", True):
                 await asyncio.to_thread(self._start_daemon_sync)
 
     async def _main(self):
         decky.logger.info("XDNA Omni plugin starting")
         async with self._lock:
+            changes = {"daemon_changed": False, "models_changed": False, "layer_changed": False}
             try:
-                await asyncio.to_thread(self._sync_bundled_assets)
+                changes = await asyncio.to_thread(self._sync_bundled_assets)
             except Exception as e:
                 decky.logger.error(f"Asset sync failed: {e}")
+            running, pid = await asyncio.to_thread(self._daemon_running, True)
+            if not running and changes.get("models_changed"):
+                await asyncio.to_thread(self._prune_stale_vaip_cache)
+            need_restart = running and (
+                changes.get("daemon_changed")
+                or changes.get("models_changed")
+                or _daemon_exe_stale(pid)
+            )
             settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
-            if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
-                self._autostart_task = asyncio.create_task(self._autostart_daemon())
+            if (need_restart or settings.get("autostart", True)) and self._has_runtime() and self._has_npu_models():
+                self._autostart_task = asyncio.create_task(
+                    self._autostart_daemon(force_restart=need_restart, prune_cache=bool(changes.get("models_changed")))
+                )
 
     async def _unload(self):
         decky.logger.info("XDNA Omni plugin unloading")
-        for task in (self._autostart_task, self._install_task):
+        self._unloading = True
+        for task in (self._autostart_task, self._install_task, self._bench_task):
             if task and not task.done():
                 task.cancel()
                 try:
                     await asyncio.wait_for(task, timeout=5)
                 except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                     pass
+        await asyncio.to_thread(self._systemctl_user, "stop", "ally-fg-bench.service")
         await asyncio.to_thread(self._stop_daemon_sync)
 
     async def get_state(self, game_id=None):
@@ -1141,43 +1447,23 @@ class Plugin:
                 await asyncio.to_thread(self._stop_daemon_sync)
             elif action == "restart":
                 await asyncio.to_thread(self._stop_daemon_sync)
-                await asyncio.to_thread(self._sync_bundled_assets)
+                changes = await asyncio.to_thread(self._sync_bundled_assets)
+                if changes.get("models_changed"):
+                    await asyncio.to_thread(self._prune_stale_vaip_cache)
                 await asyncio.to_thread(self._start_daemon_sync)
             return await asyncio.to_thread(self._build_state, game_id)
 
     async def run_bench(self, game_id=None):
         async with self._lock:
-            if self._install_state["installing"] or self._benching:
+            if self._unloading or self._install_state["installing"] or self._benching:
                 return await asyncio.to_thread(self._build_state, game_id)
             if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
                 self._bench_result = "Runtime/models missing"
                 return await asyncio.to_thread(self._build_state, game_id)
             self._benching = True
-            gid = _clean_game_id(game_id)
-            gcfg, apps = _read_all_configs()
-            eff = dict(gcfg)
-            if gid and gid in apps:
-                eff.update(apps[gid])
-            if eff.get("upscale_enabled") and eff.get("upscale_target") == "1440p" and self._has_omni_1440p_model():
-                model_arg = "omni1440p"
-            elif eff.get("upscale_enabled") and eff.get("enabled") and self._has_omni_model():
-                model_arg = "omni"
-            elif eff.get("upscale_enabled") and not eff.get("enabled") and self._has_sr_model():
-                model_arg = "sr"
-            elif self._has_xdna_model():
-                model_arg = "xdna"
-            elif self._has_omni_model():
-                model_arg = "omni"
-            elif self._has_omni_2x_model():
-                model_arg = "omni2x"
-            elif self._has_omni_1440p_model():
-                model_arg = "omni1440p"
-            else:
-                model_arg = "sr"
-            was_running, _ = await asyncio.to_thread(self._daemon_running, True)
-            if was_running:
-                await asyncio.to_thread(self._stop_daemon_sync)
+            self._bench_task = asyncio.current_task()
 
+        was_running = False
         proc = None
         used_systemd_run = False
         bench_unit = "ally-fg-bench.service"
@@ -1202,6 +1488,45 @@ class Plugin:
                     pass
 
         try:
+            async with self._lock:
+                gid = _clean_game_id(game_id)
+                gcfg, apps = _read_all_configs()
+                eff = dict(gcfg)
+                if gid and gid in apps:
+                    eff.update(apps[gid])
+                ls = self._read_layer_stats()
+                try:
+                    lr_h = int(ls.get("lr_h", 0) or 0)
+                except (TypeError, ValueError):
+                    lr_h = 0
+                want_2x = (
+                    eff.get("upscale_enabled")
+                    and eff.get("upscale_target") != "1440p"
+                    and (ls.get("sr_backend") == "xdna_omni_2x" or (0 < lr_h <= 648))
+                    and self._has_omni_2x_model()
+                )
+                if eff.get("upscale_enabled") and eff.get("upscale_target") == "1440p" and self._has_omni_1440p_model():
+                    model_arg = "omni1440p"
+                elif want_2x:
+                    model_arg = "omni2x"
+                elif eff.get("upscale_enabled") and self._has_omni_model():
+                    model_arg = "omni"
+                elif eff.get("upscale_enabled") and not eff.get("enabled") and self._has_sr_model():
+                    model_arg = "sr"
+                elif self._has_xdna_model():
+                    model_arg = "xdna"
+                elif self._has_omni_model():
+                    model_arg = "omni"
+                elif self._has_omni_2x_model():
+                    model_arg = "omni2x"
+                elif self._has_omni_1440p_model():
+                    model_arg = "omni1440p"
+                else:
+                    model_arg = "sr"
+                was_running, _ = await asyncio.to_thread(self._daemon_running, True)
+                if was_running:
+                    await asyncio.to_thread(self._stop_daemon_sync)
+
             env = _clean_env()
             cmd = [DAEMON_BIN, "--base", SHARE_DIR, "--bench", "--model", model_arg]
             if os.path.exists(os.path.join(_runtime_dir(), "bus")) and shutil.which("systemd-run"):
@@ -1238,18 +1563,21 @@ class Plugin:
             self._bench_result = f"Bench error: {e}"
         finally:
             try:
-                if was_running:
-                    await asyncio.to_thread(self._start_daemon_sync)
+                if was_running and not self._unloading:
+                    async with self._lock:
+                        if not self._unloading:
+                            await asyncio.to_thread(self._start_daemon_sync)
             except Exception as e:
                 decky.logger.error(f"Failed restarting daemon after bench: {e}")
             finally:
                 self._benching = False
+                self._bench_task = None
         async with self._lock:
             return await asyncio.to_thread(self._build_state, game_id)
 
     async def install_runtime(self, game_id=None):
         async with self._lock:
-            if self._install_state["installing"] or self._benching:
+            if self._unloading or self._install_state["installing"] or self._benching:
                 return await asyncio.to_thread(self._build_state, game_id)
             self._install_state = {"installing": True, "step": "Starting...", "error": ""}
             self._install_task = asyncio.create_task(self._do_install_runtime())
@@ -1284,25 +1612,86 @@ class Plugin:
                 raise RuntimeError(f"{args[0]} failed: {err.decode('utf-8', 'replace')[-200:]}")
             return out
 
-        def _atomic_copy_and_link(file_pairs, xclbin_src, xclbin_dst, symlinks):
-            if xclbin_src:
-                os.makedirs(os.path.dirname(xclbin_dst), exist_ok=True)
-                xt = xclbin_dst + ".tmp"
-                shutil.copy2(xclbin_src, xt)
-                os.replace(xt, xclbin_dst)
-            for src_f, dst_f in file_pairs:
-                tmp_f = dst_f + ".tmp"
-                shutil.copy2(src_f, tmp_f)
-                os.replace(tmp_f, dst_f)
-            for link_name, target in symlinks:
-                lp = os.path.join(RUNTIME_LIB_DIR, link_name)
-                tmp_lp = lp + ".tmp"
-                if os.path.lexists(tmp_lp):
-                    os.unlink(tmp_lp)
-                os.symlink(target, tmp_lp)
-                os.replace(tmp_lp, lp)
+        cancel_ev = threading.Event()
+        active_io_fut = None
 
+        async def run_io(fn, *args):
+            nonlocal active_io_fut
+            fut = asyncio.create_task(asyncio.to_thread(fn, *args))
+            active_io_fut = fut
+            try:
+                # Shield fut so cancelling _install_task does NOT mark fut.done() early while
+                # the worker thread is still executing fn(*args); drain waits for actual thread exit!
+                return await asyncio.shield(fut)
+            except BaseException:
+                cancel_ev.set()
+                raise
+
+        async def drain_active_io(timeout=5):
+            fut = active_io_fut
+            if fut is not None and not fut.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+                except BaseException:
+                    pass
+            if fut is not None and fut.done() and not fut.cancelled():
+                try:
+                    fut.exception()
+                except BaseException:
+                    pass
+            return fut
+
+        def _copy_chunked_cancel(src_f, tmp_f):
+            with open(src_f, "rb") as sf, open(tmp_f, "wb") as df:
+                while True:
+                    if cancel_ev.is_set():
+                        raise RuntimeError("Installation cancelled")
+                    chunk = sf.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    df.write(chunk)
+            shutil.copystat(src_f, tmp_f)
+
+        def _atomic_copy_and_link(file_pairs, xclbin_src, xclbin_dst, symlinks):
+            # Two-phase install: copy ALL files to .tmp first (aborting cleanly on cancel without
+            # leaving mixed-version libraries or stray .tmp files), then atomically os.replace all!
+            staged = []
+            try:
+                if xclbin_src:
+                    os.makedirs(os.path.dirname(xclbin_dst), exist_ok=True)
+                    xt = xclbin_dst + ".tmp"
+                    staged.append((xt, xclbin_dst))
+                    _copy_chunked_cancel(xclbin_src, xt)
+                for src_f, dst_f in file_pairs:
+                    tmp_f = dst_f + ".tmp"
+                    staged.append((tmp_f, dst_f))
+                    _copy_chunked_cancel(src_f, tmp_f)
+                if cancel_ev.is_set():
+                    raise RuntimeError("Installation cancelled")
+                for tmp_f, dst_f in staged:
+                    os.replace(tmp_f, dst_f)
+                staged.clear()
+                for link_name, target in symlinks:
+                    lp = os.path.join(RUNTIME_LIB_DIR, link_name)
+                    tmp_lp = lp + ".tmp"
+                    if os.path.lexists(tmp_lp):
+                        os.unlink(tmp_lp)
+                    os.symlink(target, tmp_lp)
+                    os.replace(tmp_lp, lp)
+            except BaseException:
+                for tmp_f, _ in staged:
+                    try:
+                        if os.path.lexists(tmp_f):
+                            os.unlink(tmp_f)
+                    except OSError:
+                        pass
+                raise
+
+        stopped_for_install = False
+        was_running = False
         try:
+            if self._unloading:
+                raise asyncio.CancelledError()
             cache_dir = os.path.join(USER_HOME, ".cache")
             os.makedirs(cache_dir, exist_ok=True)
             free_bytes = shutil.disk_usage(cache_dir).free
@@ -1310,17 +1699,19 @@ class Plugin:
                 raise RuntimeError(f"Need ~4 GB free in {cache_dir} (only {free_bytes // (1024 * 1024)} MB free)")
             tmp_dir = tempfile.mkdtemp(prefix="ally-fg-inst-", dir=cache_dir)
 
-            await asyncio.to_thread(self._stop_daemon_sync)
             os.makedirs(RUNTIME_LIB_DIR, exist_ok=True)
             os.makedirs(MODELS_DIR, exist_ok=True)
 
-            curl_opts = ("curl", "-fSL", "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "10240")
+            curl_opts = (
+                "curl", "-fSL", "--retry", "3", "--retry-delay", "3",
+                "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "10240",
+            )
 
             self._install_state["step"] = "Downloading AMD XRT (90 MB)..."
             xrt_zip = os.path.join(tmp_dir, "xrt.zip")
             await run_cmd(*curl_opts, XRT_URL, "-o", xrt_zip)
             xrt_unzip = os.path.join(tmp_dir, "xrt_unzip")
-            await run_cmd("unzip", "-oq", xrt_zip, "-d", xrt_unzip)
+            await run_io(_safe_extract_zip, xrt_zip, xrt_unzip, cancel_ev)
             try:
                 os.unlink(xrt_zip)
             except OSError:
@@ -1331,10 +1722,10 @@ class Plugin:
                 if fn.endswith(("-base.deb", "-npu.deb", "-amdxdna.deb")):
                     dsub = os.path.join(tmp_dir, "deb_" + fn)
                     os.makedirs(dsub, exist_ok=True)
-                    data_tar = await asyncio.to_thread(_extract_deb_data_tar, os.path.join(xrt_unzip, fn), dsub)
+                    data_tar = await run_io(_extract_deb_data_tar, os.path.join(xrt_unzip, fn), dsub, cancel_ev)
                     await run_cmd("tar", "-xf", data_tar, "-C", xrt_ext)
-                    await asyncio.to_thread(shutil.rmtree, dsub, True)
-            await asyncio.to_thread(shutil.rmtree, xrt_unzip, True)
+                    await run_io(shutil.rmtree, dsub, True)
+            await run_io(shutil.rmtree, xrt_unzip, True)
 
             self._install_state["step"] = "Downloading Ryzen AI 1.9 runtime (2.3 GB)..."
             rai_deb = os.path.join(tmp_dir, "rai.deb")
@@ -1343,7 +1734,7 @@ class Plugin:
             rai_sub = os.path.join(tmp_dir, "rai_deb")
             os.makedirs(rai_sub, exist_ok=True)
             # Stream data.tar.* directly from rai.deb into tar stdin (avoids writing a 2.3 GB duplicate temp file!)
-            rai_member, rai_off, rai_sz = await asyncio.to_thread(_find_deb_data_tar_span, rai_deb)
+            rai_member, rai_off, rai_sz = await run_io(_find_deb_data_tar_span, rai_deb)
             rai_members = (
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0",
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so",
@@ -1364,11 +1755,12 @@ class Plugin:
             stderr_task = asyncio.create_task(tp.stderr.read())
             pipe_broken = False
             try:
-                with open(rai_deb, "rb") as rf:
+                rf = open(rai_deb, "rb")
+                try:
                     rf.seek(rai_off)
                     rem = rai_sz
                     while rem > 0:
-                        chunk = await asyncio.to_thread(rf.read, min(rem, 1024 * 1024))
+                        chunk = await run_io(rf.read, min(rem, 1024 * 1024))
                         if not chunk:
                             raise RuntimeError(f"Truncated {rai_member} in rai.deb")
                         rem -= len(chunk)
@@ -1378,6 +1770,22 @@ class Plugin:
                         except (BrokenPipeError, ConnectionResetError):
                             pipe_broken = (rem > 0)
                             break
+                finally:
+                    rf_fut = await drain_active_io(5)
+                    if rf_fut is None or rf_fut.done():
+                        rf.close()
+                    else:
+                        def _close_rf(f, fh=rf):
+                            try:
+                                if not f.cancelled():
+                                    f.exception()
+                            except BaseException:
+                                pass
+                            try:
+                                fh.close()
+                            except Exception:
+                                pass
+                        rf_fut.add_done_callback(_close_rf)
                 try:
                     tp.stdin.close()
                     await tp.stdin.wait_closed()
@@ -1464,22 +1872,69 @@ class Plugin:
             if sys_ncurses:
                 symlinks.append(("libncurses.so.6", sys_ncurses))
 
-            await asyncio.to_thread(_atomic_copy_and_link, file_pairs, xclbin_src, xclbin_dst, symlinks)
-            await asyncio.to_thread(self._sync_bundled_assets)
+            # Defer stopping the running daemon until all downloads & extractions succeed!
+            async with self._lock:
+                if self._unloading:
+                    raise asyncio.CancelledError()
+                was_running, _ = await asyncio.to_thread(self._daemon_running, True)
+                if was_running:
+                    stopped_for_install = True
+                    await asyncio.to_thread(self._stop_daemon_sync)
+
+            if self._unloading:
+                raise asyncio.CancelledError()
+            await run_io(_atomic_copy_and_link, file_pairs, xclbin_src, xclbin_dst, symlinks)
+            changes = await asyncio.to_thread(self._sync_bundled_assets)
+            if changes.get("models_changed"):
+                await asyncio.to_thread(self._prune_stale_vaip_cache)
             if not self._has_runtime():
                 raise RuntimeError("Installed runtime is missing required shared libraries or SONAME symlinks")
             self._install_state["step"] = "Starting NPU daemon..."
             async with self._lock:
-                await asyncio.to_thread(self._start_daemon_sync)
+                if not self._unloading:
+                    await asyncio.to_thread(self._start_daemon_sync)
                 self._install_state = {"installing": False, "step": "Done", "error": ""}
         except asyncio.CancelledError:
+            cancel_ev.set()
+            rem_fut = await drain_active_io(5)
+            if self._unloading:
+                self._install_state = {"installing": False, "step": "", "error": ""}
+                raise
             async with self._lock:
+                if (
+                    stopped_for_install
+                    and was_running
+                    and not self._unloading
+                    and (rem_fut is None or rem_fut.done())
+                    and self._has_runtime()
+                ):
+                    try:
+                        await asyncio.to_thread(self._start_daemon_sync)
+                    except Exception:
+                        pass
                 self._install_state = {"installing": False, "step": "", "error": ""}
             raise
         except Exception as e:
             decky.logger.error(f"Runtime install failed: {e}")
             async with self._lock:
+                if stopped_for_install and was_running and not self._unloading and self._has_runtime():
+                    try:
+                        await asyncio.to_thread(self._start_daemon_sync)
+                    except Exception:
+                        pass
                 self._install_state = {"installing": False, "step": "", "error": str(e)}
         finally:
+            cancel_ev.set()
             if tmp_dir:
-                await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+                pending_fut = await drain_active_io(5)
+                if pending_fut is None or pending_fut.done():
+                    await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+                else:
+                    def _rm_after_io(f, d=tmp_dir):
+                        try:
+                            if not f.cancelled():
+                                f.exception()
+                        except BaseException:
+                            pass
+                        threading.Thread(target=shutil.rmtree, args=(d, True), daemon=True).start()
+                    pending_fut.add_done_callback(_rm_after_io)

@@ -71,12 +71,14 @@ zip_path = os.path.join(out, f"{NAME}.zip")
 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for rel, mode in sorted(bundle_files, key=lambda x: x[0]):
         info = zipfile.ZipInfo(f"{NAME}/{rel}", date_time)
+        info.create_system = 3  # UNIX so external_attr POSIX mode bits apply cleanly
         info.external_attr = (0o100000 | mode) << 16
         info.compress_type = zipfile.ZIP_DEFLATED
         with open(os.path.join(plugin_dir, rel), "rb") as f:
             z.writestr(info, f.read())
 
-digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+with open(zip_path, "rb") as f:
+    digest = hashlib.sha256(f.read()).hexdigest()
 with open(zip_path + ".sha256", "w", encoding="utf-8") as f:
     f.write(f"{digest}  {NAME}.zip\n")
 print(f"{zip_path}\nsha256 {digest}")

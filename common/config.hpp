@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -19,7 +20,7 @@ enum class PresentModeCfg : uint32_t {
 };
 
 enum class ModelCfg : uint32_t {
-    XdnaVfi = 0, // Custom single-pass XDNA-VFI v1 / XDNA-Omni v1 (native 16:9, quadratic 3x/4x)
+    XdnaVfi = 0, // Custom single-pass XDNA-VFI v2 / XDNA-Omni (native 16:9, quadratic 3x/4x)
 };
 
 enum class UpscaleTargetCfg : uint32_t {
@@ -229,12 +230,15 @@ inline Config load_config(const std::vector<std::string>& match_keys) {
             apply_kv(cfg, e.second.first, e.second.second);
         }
     }
-    for (const auto& e : entries) {
-        if (e.first == "global") continue;
-        for (const auto& mk : keys_lower) {
-            if (e.first == mk || e.first == ("app:" + mk)) {
+    // Apply app-specific sections in explicit least-specific -> most-specific order
+    // (match_keys is ordered [SteamAppId, SteamGameId, shortcut_id, exe_name], so applying
+    // in reverse guarantees SteamAppId ALWAYS overrides generic exe_name regardless of INI order).
+    for (size_t ki = keys_lower.size(); ki-- > 0; ) {
+        const std::string& mk = keys_lower[ki];
+        const std::string app_mk = "app:" + mk;
+        for (const auto& e : entries) {
+            if (e.first == mk || e.first == app_mk) {
                 apply_kv(cfg, e.second.first, e.second.second);
-                break;
             }
         }
     }
@@ -294,7 +298,20 @@ public:
         reload_now();
     }
 
+    bool poll_reload_throttled(int interval_ms = 150) {
+        auto now = std::chrono::steady_clock::now();
+        if (has_polled_ && interval_ms > 0
+            && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_poll_).count() < interval_ms) {
+            return false;
+        }
+        has_polled_ = true;
+        last_poll_ = now;
+        return poll_reload();
+    }
+
     bool poll_reload() {
+        has_polled_ = true;
+        last_poll_ = std::chrono::steady_clock::now();
         std::string cur_path = config_file_path();
         bool path_changed = (cur_path != path_);
         if (path_changed) {
@@ -324,6 +341,8 @@ public:
     }
 
     void reload_now() {
+        has_polled_ = true;
+        last_poll_ = std::chrono::steady_clock::now();
         path_ = config_file_path();
         struct stat st{};
         if (stat(path_.c_str(), &st) == 0) {
@@ -349,6 +368,8 @@ private:
     off_t       size_       = 0;
     time_t      mtime_sec_  = 0;
     long        mtime_nsec_ = 0;
+    bool        has_polled_ = false;
+    std::chrono::steady_clock::time_point last_poll_{};
 };
 
 } // namespace allyfg

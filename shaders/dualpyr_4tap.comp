@@ -1,9 +1,11 @@
 #version 450
 // XDNA Omni — Unified 4-Tap Dual-Layer Softmax Compute Shader
 // Supports:
-//   - XDNA-Omni v1 (320x180 native 16:9 fused SR+FG flow, quadratic 3x/4x curvature, learned HUD/UI mask)
-//   - XDNA-VFI v1  (256x144 native 16:9 flow, quadratic 3x/4x curvature, learned HUD/UI mask)
-//   - 4-Tap Joint Bilateral Edge-Aware Flow Upsampling (eliminates silhouette flow bleed)
+//   - XDNA-Omni Quality/1440p (320x180 native 16:9 fused SR+FG flow, quadratic 3x/4x curvature, learned HUD/UI mask)
+//   - XDNA-Omni Performance   (240x135 native 16:9 fused SR+FG flow)
+//   - XDNA-VFI v2             (256x144 native 16:9 flow, quadratic 3x/4x curvature, learned HUD/UI mask)
+//   - Motion-Aware Joint Bilateral Flow Upsampling (fast bilinear on smooth regions + t=alpha warped guide on edges)
+//   - Perceptual Guide Metric Space (exact parity across SDR UNORM, SDR sRGB, HDR10 PQ, and scRGB >80 nits)
 // Clean-room GLSL 450 implementation (MIT License)
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -13,8 +15,8 @@ layout(set = 0, binding = 1) uniform sampler2D t1;   // Full-res real frame B (t
 layout(set = 0, binding = 2) uniform sampler2D t2;   // Layer A flow [a0x, a0y, a1x, a1y] (RGBA16F)
 layout(set = 0, binding = 3) uniform sampler2D t3;   // Layer B flow [b0x, b0y, b1x, b1y] (RGBA16F)
 layout(set = 0, binding = 4) uniform sampler2D t4;   // 4-way softmax logits [l0a, l1a, l0b, l1b] (RGBA16F)
-layout(set = 0, binding = 5) uniform sampler2D td1;  // Downscaled real frame B (bilateral guide + HUD lock)
-layout(set = 0, binding = 6) uniform sampler2D td0;  // Downscaled real frame A (bilateral guide + ghost killer)
+layout(set = 0, binding = 5) uniform sampler2D td1;  // Perceptual downscaled real frame B (R8G8B8A8_UNORM)
+layout(set = 0, binding = 6) uniform sampler2D td0;  // Perceptual downscaled real frame A (R8G8B8A8_UNORM)
 
 #ifdef OUT_FMT_RGBA16F
 layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D outImg;
@@ -22,104 +24,190 @@ layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D outImg;
 layout(set = 0, binding = 7, rgba8) writeonly uniform image2D outImg;
 #endif
 
-layout(set = 0, binding = 8) uniform sampler2D t8;   // XDNA-VFI aux [acc_x, acc_y, ui_prob, conf] (RGBA16F)
+layout(set = 0, binding = 8) uniform sampler2D t8;   // Aux [acc_x, acc_y, ui_prob, conf] (RGBA16F)
 
 layout(push_constant) uniform Push {
     vec2  uRes;
     float uAlpha;
-    uint  uFlags; // bit0=fg_on, bit1=hud_lock, bit2=split_screen, bit3=is_xdna, bit4=edge_bilateral
+    uint  uFlags; // bit0=fg_on, bit1=hud_lock, bit2=split_screen, bit3=is_linear, bit4=edge_bilateral, bit5=is_scrgb
 } pc;
 
-const vec2  XDNA_UV_SCALE = vec2(1.0 / 512.0,  1.0 / 288.0);
+const vec2 XDNA_UV_SCALE = vec2(1.0 / 512.0, 1.0 / 288.0);
 
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 vec2  sat2(vec2 v) { return clamp(v, vec2(0.0), vec2(1.0)); }
 
-// Universal 1:1 thin static HUD / static object edge lock
-vec3 lock_thin_static_hud(vec3 out_col, vec2 uv, vec3 raw0, vec3 raw1) {
-    vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
-    vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
-    vec3 o_c  = clamp(out_col, vec3(0.0), vec3(1.0));
-    vec3 d1_c = textureLod(td1, uv, 0.0).rgb;
-    vec3 rhf_v = abs(r1_c - d1_c);
+vec3 lin_to_srgb(vec3 x) {
+    vec3 c = clamp(x, vec3(0.0), vec3(1.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+vec3 safe_rgb(vec3 c, bool allow_neg) {
+    vec3 lo = allow_neg ? vec3(-65504.0) : vec3(0.0);
+    vec3 clamped = clamp(c, lo, vec3(65504.0));
+    return mix(clamped, vec3(0.0), isnan(c));
+}
+
+// Convert linear/scRGB full-res samples into the exact perceptual [0,1] guide space written into td0/td1
+// by downscale_box.comp, without altering the actual blended output pixels (out_col stays full linear/HDR).
+// Clamps finite upper bound BEFORE Reinhard division so +Inf never produces Inf/Inf = NaN.
+vec3 to_guide(vec3 c, bool is_lin, bool is_scrgb) {
+    vec3 p = clamp(c, vec3(0.0), vec3(65504.0));
+    p = mix(p, vec3(0.0), isnan(c));
+    if (is_scrgb) {
+        vec3 t = p / (vec3(1.0) + p);
+        return pow(clamp(t, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+    }
+    if (is_lin) {
+        return lin_to_srgb(p);
+    }
+    return clamp(p, vec3(0.0), vec3(1.0));
+}
+
+float l1_3(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return (d.r + d.g + d.b) * 0.3333333;
+}
+
+// Universal 1:1 thin static HUD / static object edge lock (early-outs before td1 fetch on ~98% of pixels).
+// Gated by hud_gate = max(bg_moving, src_not_flying) so fast moving objects crossing a static
+// high-frequency background (brick wall, fence, tiled floor) are NEVER punched with static holes!
+vec3 lock_thin_static_hud(
+    vec3 out_col, vec2 uv, vec3 raw0, vec3 raw1, float a,
+    vec3 r1_g, float raw_err, float warp_diff, float hud_gate
+) {
+    if (hud_gate <= 0.01 || raw_err >= 0.030 || warp_diff <= 0.035) {
+        return out_col;
+    }
+    vec3 d1_g = textureLod(td1, uv, 0.0).rgb;
+    vec3 rhf_v = abs(r1_g - d1_g);
     float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * 0.3333333;
     if (raw_hf > 0.035) {
-        vec3 re_v = abs(r0_c - r1_c);
-        float raw_err = (re_v.r + re_v.g + re_v.b) * 0.3333333;
-        vec3 wd_v = abs(o_c - r1_c);
-        float warp_diff = (wd_v.r + wd_v.g + wd_v.b) * 0.3333333;
         float hud_w = sat((0.030 - raw_err) * 45.0)
                     * sat((raw_hf - 0.035) * 16.0)
-                    * sat((warp_diff - 0.035) * 18.0);
-        out_col = mix(out_col, raw1, hud_w);
+                    * sat((warp_diff - 0.035) * 18.0)
+                    * hud_gate;
+        out_col = mix(out_col, mix(raw0, raw1, a), hud_w);
     }
     return out_col;
 }
 
 // Physics-exact static-occluder ghost killer (works on 1px hairlines, learned UI, AND arbitrary
-// solid static objects like white HUD panels/text or static chase-cam cars in SDR & HDR10 PQ):
-// If sample c0 = t0(uv0) disagrees with c1 = t1(uv1) AND uv0 is stationary (t0(uv0) == t1(uv0))
-// while being absent from (raw0, raw1) at uv (or inside learned static UI), then c0 bled out of
-// an adjacent static occluder and cannot have moved to uv at t=alpha -> suppress w0 cleanly.
+// solid static objects like white HUD panels/text or static chase-cam cars in SDR, HDR10 PQ, and scRGB).
+// Returns (e0, e1) source-stationarity errors so the downstream stabilizer reuses them with zero extra taps.
 void suppress_static_ghosts(
-    vec3 c0_c, vec3 c1_c, vec2 uv0, vec2 uv1,
-    float derr, bool hud_lock, vec3 r0_c, vec3 r1_c,
-    inout float w0, inout float w1
+    vec3 c0_g, vec3 c1_g, vec2 uv0, vec2 uv1,
+    float derr, float raw_err, bool hud_lock, bool is_lin, bool is_scrgb,
+    vec3 r0_g, vec3 r1_g,
+    inout float w0, inout float w1,
+    out float out_e0, out float out_e1
 ) {
+    // Distance of each warped sample to the local real frames at uv (pure ALU — zero texture fetches!)
+    float m0 = min(l1_3(c0_g, r0_g), l1_3(c0_g, r1_g));
+    float m1 = min(l1_3(c1_g, r0_g), l1_3(c1_g, r1_g));
+
+    // Skip opposite-frame full-res fetches + to_guide pow() on ~85-95% of pixels where neither
+    // ghost-killer (derr > 0.045) nor downstream static stabilizer (raw_err < 0.14 && warp_diff > 0.04) can fire!
+    if (derr <= 0.045 && (raw_err >= 0.14 || max(m0, m1) <= 0.030)) {
+        out_e0 = 1.0;
+        out_e1 = 1.0;
+        return;
+    }
+
+    vec3 s0_t1 = to_guide(textureLod(t1, uv0, 0.0).rgb, is_lin, is_scrgb);
+    vec3 s1_t0 = to_guide(textureLod(t0, uv1, 0.0).rgb, is_lin, is_scrgb);
+    out_e0 = l1_3(c0_g, s0_t1);
+    out_e1 = l1_3(c1_g, s1_t0);
+
     if (derr <= 0.045) return;
     float eg = sat((derr - 0.045) * 20.0);
 
-    vec3 s0_t1 = clamp(textureLod(t1, uv0, 0.0).rgb, vec3(0.0), vec3(1.0));
-    vec3 s1_t0 = clamp(textureLod(t0, uv1, 0.0).rgb, vec3(0.0), vec3(1.0));
-    vec3 ea0v = abs(c0_c - s0_t1); float e0 = (ea0v.r + ea0v.g + ea0v.b) * 0.3333333;
-    vec3 ea1v = abs(c1_c - s1_t0); float e1 = (ea1v.r + ea1v.g + ea1v.b) * 0.3333333;
-
-    // Distance of each warped sample to the local real frames at uv
-    vec3 m0a = abs(c0_c - r0_c); vec3 m0b = abs(c0_c - r1_c);
-    float m0 = min((m0a.r + m0a.g + m0a.b), (m0b.r + m0b.g + m0b.b)) * 0.3333333;
-    vec3 m1a = abs(c1_c - r0_c); vec3 m1b = abs(c1_c - r1_c);
-    float m1 = min((m1a.r + m1a.g + m1a.b), (m1b.r + m1b.g + m1b.b)) * 0.3333333;
-
     // 1) Solid static-occluder ghost (any width — HUD panels, white text, static chase-cam car)
-    float st0 = sat((0.035 - e0) * 40.0);
-    float st1 = sat((0.035 - e1) * 40.0);
+    float st0 = sat((0.035 - out_e0) * 40.0);
+    float st1 = sat((0.035 - out_e1) * 40.0);
     float g0 = st0 * sat((m0 - 0.055) * 16.0)
-             * max(sat((m0 - m1 - 0.045) * 16.0), sat((e1 - e0 - 0.04) * 16.0));
+             * max(sat((m0 - m1 - 0.045) * 16.0), sat((out_e1 - out_e0 - 0.04) * 16.0));
     float g1 = st1 * sat((m1 - 0.055) * 16.0)
-             * max(sat((m1 - m0 - 0.045) * 16.0), sat((e0 - e1 - 0.04) * 16.0));
+             * max(sat((m1 - m0 - 0.045) * 16.0), sat((out_e0 - out_e1 - 0.04) * 16.0));
 
     if (hud_lock) {
-        // 2) Thin static HUD hairlines (1-3px crosshairs/borders)
-        vec3 d0_c = textureLod(td0, uv0, 0.0).rgb;
-        vec3 d1_c = textureLod(td1, uv1, 0.0).rgb;
-        vec3 hf0v = abs(c0_c - d0_c); float hf0 = (hf0v.r + hf0v.g + hf0v.b) * 0.3333333;
-        vec3 hf1v = abs(c1_c - d1_c); float hf1 = (hf1v.r + hf1v.g + hf1v.b) * 0.3333333;
-        g0 = max(g0, sat((0.055 - e0) * 25.0) * sat((hf0 - 0.055) * 14.0));
-        g1 = max(g1, sat((0.055 - e1) * 25.0) * sat((hf1 - 0.055) * 14.0));
+        // 2) Thin static HUD hairlines (1-3px crosshairs/borders), gated by local absence + asymmetry
+        //    so two valid high-frequency static background samples never both get suppressed to zero.
+        vec3 d0_g = textureLod(td0, uv0, 0.0).rgb;
+        vec3 d1_g = textureLod(td1, uv1, 0.0).rgb;
+        vec3 hf0v = abs(c0_g - d0_g); float hf0 = (hf0v.r + hf0v.g + hf0v.b) * 0.3333333;
+        vec3 hf1v = abs(c1_g - d1_g); float hf1 = (hf1v.r + hf1v.g + hf1v.b) * 0.3333333;
+        g0 = max(g0, sat((0.055 - out_e0) * 25.0) * sat((hf0 - 0.055) * 14.0)
+                     * sat((m0 - 0.045) * 18.0)
+                     * max(sat((hf0 - hf1 - 0.03) * 14.0), sat((out_e1 - out_e0 - 0.04) * 16.0)));
+        g1 = max(g1, sat((0.055 - out_e1) * 25.0) * sat((hf1 - 0.055) * 14.0)
+                     * sat((m1 - 0.045) * 18.0)
+                     * max(sat((hf1 - hf0 - 0.03) * 14.0), sat((out_e0 - out_e1 - 0.04) * 16.0)));
 
-        // 3) Learned static UI probability at sampled source coordinates
+        // 3) Learned static UI probability at sampled source coordinates (gated by local absence
+        //    so anti-aliased / semi-transparent static HUD borders never delete their own valid HUD tap!)
         float ui0 = textureLod(t8, uv0, 0.0).z;
         float ui1 = textureLod(t8, uv1, 0.0).z;
-        g0 = max(g0, sat((0.055 - e0) * 25.0) * sat((ui0 - 0.25) * 4.0) * sat((ui0 - ui1 - 0.10) * 5.0));
-        g1 = max(g1, sat((0.055 - e1) * 25.0) * sat((ui1 - 0.25) * 4.0) * sat((ui1 - ui0 - 0.10) * 5.0));
+        g0 = max(g0, sat((0.055 - out_e0) * 25.0) * sat((m0 - 0.045) * 18.0) * sat((ui0 - 0.25) * 4.0) * sat((ui0 - ui1 - 0.10) * 5.0));
+        g1 = max(g1, sat((0.055 - out_e1) * 25.0) * sat((m1 - 0.045) * 18.0) * sat((ui1 - 0.25) * 4.0) * sat((ui1 - ui0 - 0.10) * 5.0));
     }
 
     w0 *= (1.0 - g0 * eg);
     w1 *= (1.0 - g1 * eg);
 }
 
-// Compute 4-tap joint bilateral weights over the 2x2 neighborhood in the flow grid
-void compute_bilateral_2x2(
+vec4 fetch_bilat(sampler2D tex, ivec2 p00, ivec2 p10, ivec2 p01, ivec2 p11, vec4 bw) {
+    return texelFetch(tex, p00, 0) * bw.x
+         + texelFetch(tex, p10, 0) * bw.y
+         + texelFetch(tex, p01, 0) * bw.z
+         + texelFetch(tex, p11, 0) * bw.w;
+}
+
+// Motion-aware 4-tap joint bilateral flow upsampling:
+//   - On ~90% smooth flow regions (flow_spread < 0.35), skips td0/td1 & exp() completely (~45% bandwidth win).
+//   - On static discontinuities (HUD / chase-cam car), snaps using unwarped perceptual r0_g/r1_g vs td0/td1.
+//   - On moving silhouettes, evaluates candidate flows at their WARPED t=alpha positions (td0 vs td1) so
+//     flow boundaries align to the true intermediate t=alpha silhouette instead of imprinting t=0/t=1 seams!
+// Occlusion-aware motion-adaptive 2x2 bilateral flow & logit upsampler.
+// Returns both bilateral-filtered flow (flA_out) AND logits (lg_out) with zero redundant t4 fetches.
+// In one-sided occlusion zones (where the NPU's t4 logits strongly favor t0 OR t1), symmetric
+// warped-color error is invalid and must NOT penalize the true occluded-background corner —
+// scaling each corner's symmetric warp penalty by its NPU visibility symmetry preserves learned
+// one-sided occlusion masks and eliminates 6-8px moving-silhouette background-drag halos!
+// Probability that a corner uses Layer A AND sees both t0 & t1 symmetrically (0 for 1-sided
+// occluded corners OR Layer-B-dominated corners whose unused Layer A flow t2 must not be penalized).
+float logit_vis_sym(vec4 lg) {
+    float m = max(max(lg.x, lg.y), max(lg.z, lg.w));
+    float ea0 = exp(clamp(lg.x - m, -16.0, 0.0));
+    float ea1 = exp(clamp(lg.y - m, -16.0, 0.0));
+    float eb0 = exp(clamp(lg.z - m, -16.0, 0.0));
+    float eb1 = exp(clamp(lg.w - m, -16.0, 0.0));
+    float sa = ea0 + ea1;
+    float s = max(sa + eb0 + eb1, 1e-4);
+    float pA = sa / s;
+    float symA = 2.0 * min(ea0, ea1) / max(sa, 1e-4);
+    return pA * symA;
+}
+
+bool compute_bilateral_2x2(
     vec2 uv,
     float a,
-    vec3 raw0,
-    vec3 raw1,
+    float raw_err,
+    vec3 r0_g,
+    vec3 r1_g,
+    vec2 sc0,
+    vec2 sc1,
+    vec2 quad_uv_approx,
     ivec2 fsz,
     out ivec2 p00,
     out ivec2 p10,
     out ivec2 p01,
     out ivec2 p11,
-    out vec4 bw
+    out vec4 bw,
+    out vec4 flA_out,
+    out vec4 lg_out
 ) {
     vec2 fsz_f = vec2(fsz);
     vec2 fc = uv * fsz_f - vec2(0.5);
@@ -128,48 +216,114 @@ void compute_bilateral_2x2(
 
     ivec2 b0 = ivec2(f0);
     ivec2 max_p = fsz - ivec2(1);
-    p00 = clamp(b0,                  ivec2(0), max_p);
-    p10 = clamp(b0 + ivec2(1, 0),    ivec2(0), max_p);
-    p01 = clamp(b0 + ivec2(0, 1),    ivec2(0), max_p);
-    p11 = clamp(b0 + ivec2(1, 1),    ivec2(0), max_p);
+    p00 = clamp(b0,               ivec2(0), max_p);
+    p10 = clamp(b0 + ivec2(1, 0), ivec2(0), max_p);
+    p01 = clamp(b0 + ivec2(0, 1), ivec2(0), max_p);
+    p11 = clamp(b0 + ivec2(1, 1), ivec2(0), max_p);
 
-    vec2 inv_fsz = vec2(1.0) / fsz_f;
-    vec2 uv00 = (vec2(p00) + vec2(0.5)) * inv_fsz;
-    vec2 uv10 = (vec2(p10) + vec2(0.5)) * inv_fsz;
-    vec2 uv01 = (vec2(p01) + vec2(0.5)) * inv_fsz;
-    vec2 uv11 = (vec2(p11) + vec2(0.5)) * inv_fsz;
+    vec4 f00 = texelFetch(t2, p00, 0);
+    vec4 f10 = texelFetch(t2, p10, 0);
+    vec4 f01 = texelFetch(t2, p01, 0);
+    vec4 f11 = texelFetch(t2, p11, 0);
+
+    vec4 d10 = abs(f10 - f00);
+    vec4 d01 = abs(f01 - f00);
+    vec4 d11 = abs(f11 - f00);
+    float spread = max(
+        max(max(d10.x, d10.y), max(d10.z, d10.w)),
+        max(max(max(d01.x, d01.y), max(d01.z, d01.w)),
+            max(max(d11.x, d11.y), max(d11.z, d11.w)))
+    );
+
+    float b00 = (1.0 - fr.x) * (1.0 - fr.y);
+    float b10 = fr.x         * (1.0 - fr.y);
+    float b01 = (1.0 - fr.x) * fr.y;
+    float b11 = fr.x         * fr.y;
+
+    if (spread < 0.35) {
+        bw = vec4(b00, b10, b01, b11);
+        flA_out = f00 * b00 + f10 * b10 + f01 * b01 + f11 * b11;
+        lg_out = textureLod(t4, uv, 0.0);
+        return false;
+    }
+
+    vec4 l00 = texelFetch(t4, p00, 0);
+    vec4 l10 = texelFetch(t4, p10, 0);
+    vec4 l01 = texelFetch(t4, p01, 0);
+    vec4 l11 = texelFetch(t4, p11, 0);
 
     float om_a = 1.0 - a;
-    vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
-    vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
-    vec3 d0_00 = r0_c - textureLod(td0, uv00, 0.0).rgb;
-    vec3 d1_00 = r1_c - textureLod(td1, uv00, 0.0).rgb;
-    vec3 d0_10 = r0_c - textureLod(td0, uv10, 0.0).rgb;
-    vec3 d1_10 = r1_c - textureLod(td1, uv10, 0.0).rgb;
-    vec3 d0_01 = r0_c - textureLod(td0, uv01, 0.0).rgb;
-    vec3 d1_01 = r1_c - textureLod(td1, uv01, 0.0).rgb;
-    vec3 d0_11 = r0_c - textureLod(td0, uv11, 0.0).rgb;
-    vec3 d1_11 = r1_c - textureLod(td1, uv11, 0.0).rgb;
+    float mov_w = sat((raw_err - 0.025) * 25.0);
+    float e00 = 0.0, e10 = 0.0, e01 = 0.0, e11 = 0.0;
 
-    float e00 = om_a * dot(d0_00, d0_00) + a * dot(d1_00, d1_00);
-    float e10 = om_a * dot(d0_10, d0_10) + a * dot(d1_10, d1_10);
-    float e01 = om_a * dot(d0_01, d0_01) + a * dot(d1_01, d1_01);
-    float e11 = om_a * dot(d0_11, d0_11) + a * dot(d1_11, d1_11);
+    if (mov_w < 0.99) {
+        vec2 inv_fsz = vec2(1.0) / fsz_f;
+        vec2 uv00 = (vec2(p00) + vec2(0.5)) * inv_fsz;
+        vec2 uv10 = (vec2(p10) + vec2(0.5)) * inv_fsz;
+        vec2 uv01 = (vec2(p01) + vec2(0.5)) * inv_fsz;
+        vec2 uv11 = (vec2(p11) + vec2(0.5)) * inv_fsz;
 
-    float w00 = (1.0 - fr.x) * (1.0 - fr.y) * max(exp(-e00 * 32.0), 0.008);
-    float w10 = fr.x         * (1.0 - fr.y) * max(exp(-e10 * 32.0), 0.008);
-    float w01 = (1.0 - fr.x) * fr.y         * max(exp(-e01 * 32.0), 0.008);
-    float w11 = fr.x         * fr.y         * max(exp(-e11 * 32.0), 0.008);
+        vec3 d0_00 = r0_g - textureLod(td0, uv00, 0.0).rgb;
+        vec3 d1_00 = r1_g - textureLod(td1, uv00, 0.0).rgb;
+        vec3 d0_10 = r0_g - textureLod(td0, uv10, 0.0).rgb;
+        vec3 d1_10 = r1_g - textureLod(td1, uv10, 0.0).rgb;
+        vec3 d0_01 = r0_g - textureLod(td0, uv01, 0.0).rgb;
+        vec3 d1_01 = r1_g - textureLod(td1, uv01, 0.0).rgb;
+        vec3 d0_11 = r0_g - textureLod(td0, uv11, 0.0).rgb;
+        vec3 d1_11 = r1_g - textureLod(td1, uv11, 0.0).rgb;
+
+        e00 = (om_a * dot(d0_00, d0_00) + a * dot(d1_00, d1_00)) * (1.0 - mov_w);
+        e10 = (om_a * dot(d0_10, d0_10) + a * dot(d1_10, d1_10)) * (1.0 - mov_w);
+        e01 = (om_a * dot(d0_01, d0_01) + a * dot(d1_01, d1_01)) * (1.0 - mov_w);
+        e11 = (om_a * dot(d0_11, d0_11) + a * dot(d1_11, d1_11)) * (1.0 - mov_w);
+    }
+
+    if (mov_w > 0.01) {
+        float vs00 = logit_vis_sym(l00);
+        float vs10 = logit_vis_sym(l10);
+        float vs01 = logit_vis_sym(l01);
+        float vs11 = logit_vis_sym(l11);
+
+        vec3 m00 = textureLod(td0, sat2(uv + f00.xy * sc0 + quad_uv_approx), 0.0).rgb
+                 - textureLod(td1, sat2(uv + f00.zw * sc1 + quad_uv_approx), 0.0).rgb;
+        vec3 m10 = textureLod(td0, sat2(uv + f10.xy * sc0 + quad_uv_approx), 0.0).rgb
+                 - textureLod(td1, sat2(uv + f10.zw * sc1 + quad_uv_approx), 0.0).rgb;
+        vec3 m01 = textureLod(td0, sat2(uv + f01.xy * sc0 + quad_uv_approx), 0.0).rgb
+                 - textureLod(td1, sat2(uv + f01.zw * sc1 + quad_uv_approx), 0.0).rgb;
+        vec3 m11 = textureLod(td0, sat2(uv + f11.xy * sc0 + quad_uv_approx), 0.0).rgb
+                 - textureLod(td1, sat2(uv + f11.zw * sc1 + quad_uv_approx), 0.0).rgb;
+
+        float m2_00 = dot(m00, m00);
+        float m2_10 = dot(m10, m10);
+        float m2_01 = dot(m01, m01);
+        float m2_11 = dot(m11, m11);
+
+        // Give uninformative 1-sided/Layer-B corners a capped neutral reference error derived from
+        // valid 2-sided corners (never a free 0.0 bonus that erodes moving foreground silhouettes,
+        // while still protecting genuine occlusion boundaries against mismatched 2-sided flows!).
+        float min2 = 1e6;
+        if (vs00 > 0.35) min2 = min(min2, m2_00);
+        if (vs10 > 0.35) min2 = min(min2, m2_10);
+        if (vs01 > 0.35) min2 = min(min2, m2_01);
+        if (vs11 > 0.35) min2 = min(min2, m2_11);
+        float e_neut = (min2 < 1e5) ? min(min2, 0.12) : 0.0;
+
+        e00 += mix(e_neut, m2_00, vs00) * mov_w;
+        e10 += mix(e_neut, m2_10, vs10) * mov_w;
+        e01 += mix(e_neut, m2_01, vs01) * mov_w;
+        e11 += mix(e_neut, m2_11, vs11) * mov_w;
+    }
+
+    float w00 = b00 * max(exp(-e00 * 32.0), 0.008);
+    float w10 = b10 * max(exp(-e10 * 32.0), 0.008);
+    float w01 = b01 * max(exp(-e01 * 32.0), 0.008);
+    float w11 = b11 * max(exp(-e11 * 32.0), 0.008);
 
     float inv_sum = 1.0 / max(w00 + w10 + w01 + w11, 1e-5);
     bw = vec4(w00, w10, w01, w11) * inv_sum;
-}
-
-vec4 fetch_bilat(sampler2D tex, ivec2 p00, ivec2 p10, ivec2 p01, ivec2 p11, vec4 bw) {
-    return texelFetch(tex, p00, 0) * bw.x
-         + texelFetch(tex, p10, 0) * bw.y
-         + texelFetch(tex, p01, 0) * bw.z
-         + texelFetch(tex, p11, 0) * bw.w;
+    flA_out = f00 * bw.x + f10 * bw.y + f01 * bw.z + f11 * bw.w;
+    lg_out  = l00 * bw.x + l10 * bw.y + l01 * bw.z + l11 * bw.w;
+    return true;
 }
 
 void main() {
@@ -182,32 +336,44 @@ void main() {
     bool fg_on      = (pc.uFlags & 1u)  != 0u;
     bool hud_lock   = (pc.uFlags & 2u)  != 0u;
     bool split_on   = (pc.uFlags & 4u)  != 0u;
+    bool is_lin     = (pc.uFlags & 8u)  != 0u;
     bool edge_bilat = (pc.uFlags & 16u) != 0u;
+    bool is_scrgb   = (pc.uFlags & 32u) != 0u;
 
     bool raw_side = (!fg_on) || (split_on && uv.x > 0.5);
     vec3 out_col;
 
     if (raw_side) {
-        out_col = textureLod(t1, uv, 0.0).rgb;
+        out_col = safe_rgb(textureLod(t1, uv, 0.0).rgb, is_scrgb);
     } else {
         float a = pc.uAlpha;
         float om_a = 1.0 - a;
-        vec3 raw0 = textureLod(t0, uv, 0.0).rgb;
-        vec3 raw1 = textureLod(t1, uv, 0.0).rgb;
-        vec3 r0_c = clamp(raw0, vec3(0.0), vec3(1.0));
-        vec3 r1_c = clamp(raw1, vec3(0.0), vec3(1.0));
+        vec3 raw0 = safe_rgb(textureLod(t0, uv, 0.0).rgb, is_scrgb);
+        vec3 raw1 = safe_rgb(textureLod(t1, uv, 0.0).rgb, is_scrgb);
+        vec3 r0_g = to_guide(raw0, is_lin, is_scrgb);
+        vec3 r1_g = to_guide(raw1, is_lin, is_scrgb);
+        float raw_err = l1_3(r0_g, r1_g);
 
         ivec2 p00 = ivec2(0), p10 = ivec2(0), p01 = ivec2(0), p11 = ivec2(0);
         vec4 bw = vec4(1.0, 0.0, 0.0, 0.0);
         vec2 sc0 = XDNA_UV_SCALE * a;
         vec2 sc1 = XDNA_UV_SCALE * om_a;
 
+        vec4 aux_lin = textureLod(t8, uv, 0.0);
+        vec2 quad_approx = aux_lin.xy * XDNA_UV_SCALE * (a * om_a);
+
+        bool use_bilat = false;
+        vec4 flA_cached = vec4(0.0);
+        vec4 lg = vec4(0.0);
         if (edge_bilat) {
             ivec2 fsz = textureSize(t2, 0);
-            compute_bilateral_2x2(uv, a, raw0, raw1, fsz, p00, p10, p01, p11, bw);
+            use_bilat = compute_bilateral_2x2(
+                uv, a, raw_err, r0_g, r1_g, sc0, sc1, quad_approx, fsz,
+                p00, p10, p01, p11, bw, flA_cached, lg
+            );
+        } else {
+            lg = textureLod(t4, uv, 0.0);
         }
-
-        vec4 lg = edge_bilat ? fetch_bilat(t4, p00, p10, p01, p11, bw) : textureLod(t4, uv, 0.0);
         float mx = max(max(lg.x, lg.y), max(lg.z, lg.w));
         vec4 e = exp(lg - mx);
 
@@ -219,58 +385,47 @@ void main() {
         w0a *= inv_sum; w1a *= inv_sum;
         w0b *= inv_sum; w1b *= inv_sum;
 
-        vec4 aux = edge_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : textureLod(t8, uv, 0.0);
+        vec4 aux = use_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : aux_lin;
         vec2 quad_uv = aux.xy * XDNA_UV_SCALE * (a * om_a);
 
         vec3 colA = vec3(0.0);
         float wA = 0.0;
-        float derrA = 0.0;
+        float eff_derrA = 0.0;
         bool hasA = false;
         bool hasErrA = false;
-        vec2 uv0a_saved = uv;
-        vec2 uv1a_saved = uv;
-        vec3 c0a_saved = r0_c;
-        vec3 c1a_saved = r1_c;
-        bool has_uv0a = false;
-        bool has_uv1a = false;
+        float src_min_eA = 1.0;
 
         if (w0a + w1a > 0.005) {
-            vec4 flA = edge_bilat ? fetch_bilat(t2, p00, p10, p01, p11, bw) : textureLod(t2, uv, 0.0);
+            vec4 flA = edge_bilat ? flA_cached : textureLod(t2, uv, 0.0);
             vec2 uv0a = sat2(uv + flA.xy * sc0 + quad_uv);
             vec2 uv1a = sat2(uv + flA.zw * sc1 + quad_uv);
             bool u0 = (w0a > 0.005);
             bool u1 = (w1a > 0.005);
-            vec3 c0a = u0 ? textureLod(t0, uv0a, 0.0).rgb : vec3(0.0);
-            vec3 c1a = u1 ? textureLod(t1, uv1a, 0.0).rgb : vec3(0.0);
+            vec3 c0a = u0 ? safe_rgb(textureLod(t0, uv0a, 0.0).rgb, is_scrgb) : vec3(0.0);
+            vec3 c1a = u1 ? safe_rgb(textureLod(t1, uv1a, 0.0).rgb, is_scrgb) : vec3(0.0);
             float wa0 = u0 ? w0a : 0.0;
             float wa1 = u1 ? w1a : 0.0;
-            uv0a_saved = uv0a; uv1a_saved = uv1a;
-            c0a_saved = clamp(c0a, vec3(0.0), vec3(1.0));
-            c1a_saved = clamp(c1a, vec3(0.0), vec3(1.0));
-            has_uv0a = u0; has_uv1a = u1;
 
             if (u0 && u1) {
                 hasErrA = true;
-                vec3 c0_c = clamp(c0a, vec3(0.0), vec3(1.0));
-                vec3 c1_c = clamp(c1a, vec3(0.0), vec3(1.0));
-                vec3 dv = abs(c0_c - c1_c);
-                derrA = (dv.r + dv.g + dv.b) * 0.3333333;
+                vec3 c0_g = to_guide(c0a, is_lin, is_scrgb);
+                vec3 c1_g = to_guide(c1a, is_lin, is_scrgb);
+                float derrA = l1_3(c0_g, c1_g);
 
-                // 1) Static-occluder ghost killer FIRST (before any disocclusion sharpening!) so a warped
-                //    static white HUD/car/object pixel is cleanly dropped while preserving the valid moving side.
-                suppress_static_ghosts(c0_c, c1_c, uv0a, uv1a, derrA, hud_lock, r0_c, r1_c, wa0, wa1);
+                // 1) Static-occluder ghost killer FIRST (skips opposite-frame taps on ~90% of pixels!)
+                float e0a = 1.0, e1a = 1.0;
+                suppress_static_ghosts(c0_g, c1_g, uv0a, uv1a, derrA, raw_err, hud_lock, is_lin, is_scrgb, r0_g, r1_g, wa0, wa1, e0a, e1a);
 
-                // 2) Source-flow consistency (occlusion rejection): only triggers when one sampled
-                //    source pixel belongs to a genuinely different motion layer (e.g. static car/HUD
-                //    or held viewmodel vs moving road/wall).
+                // 2) Full-frame source-flow consistency (occlusion rejection without 3x/4x alpha-reversal!)
                 if (derrA > 0.05) {
                     vec2 f_at_0 = textureLod(t2, uv0a, 0.0).xy;
                     vec2 f_at_1 = textureLod(t2, uv1a, 0.0).zw;
                     float fc0 = length(f_at_0 - flA.xy);
                     float fc1 = length(f_at_1 - flA.zw);
+                    float fc_thr = max(1.1, 0.30 * max(length(flA.xy), length(flA.zw)));
                     float fc_gap = abs(fc0 - fc1);
-                    if (fc_gap > 0.55) {
-                        float occ_w = sat((derrA - 0.05) * 14.0) * sat((fc_gap - 0.55) * 0.85);
+                    if (fc_gap > fc_thr && min(fc0, fc1) < max(0.75, 0.50 * fc_thr)) {
+                        float occ_w = sat((derrA - 0.05) * 14.0) * sat((fc_gap - fc_thr) * 0.55);
                         if (fc0 > fc1) {
                             wa0 *= (1.0 - occ_w);
                         } else {
@@ -279,19 +434,35 @@ void main() {
                     }
                 }
 
-                // 3) Confident disocclusion sharpening ONLY when the network's own softmax logits
-                //    express a clear visibility preference (dom_gap > 0.22). Never coin-flip neutral
-                //    anti-aliased bright white edges!
+                // 3) Alpha-normalized disocclusion sharpening (neutral logits stay 0.0 across 2x/3x/4x!)
                 if (derrA > 0.08) {
-                    float dom_gap = abs(wa0 - wa1) / max(wa0 + wa1, 1e-4);
+                    float v0 = wa0 / max(om_a, 1e-3);
+                    float v1 = wa1 / max(a,    1e-3);
+                    float dom_gap = abs(v0 - v1) / max(v0 + v1, 1e-4);
                     if (dom_gap > 0.22) {
                         float sharpen = 0.85 * sat((dom_gap - 0.22) * 3.5) * sat((derrA - 0.08) * 6.0);
-                        if (wa0 > wa1) {
+                        if (v0 > v1) {
                             wa1 *= (1.0 - sharpen);
                         } else {
                             wa0 *= (1.0 - sharpen);
                         }
                     }
+                }
+
+                // Post-rejection residual error and post-rejection weighted source stationarity
+                // (never lets a rejected static occluder tap poison the stabilizer into erasing a rescued moving object!)
+                float wsumA = max(wa0 + wa1, 1e-4);
+                eff_derrA = derrA * (2.0 * min(wa0, wa1) / wsumA);
+                src_min_eA = (wa0 * e0a + wa1 * e1a) / wsumA;
+            } else if (u0 && raw_err < 0.14) {
+                vec3 c0_g = to_guide(c0a, is_lin, is_scrgb);
+                if (min(l1_3(c0_g, r0_g), l1_3(c0_g, r1_g)) > 0.030) {
+                    src_min_eA = l1_3(c0_g, to_guide(textureLod(t1, uv0a, 0.0).rgb, is_lin, is_scrgb));
+                }
+            } else if (u1 && raw_err < 0.14) {
+                vec3 c1_g = to_guide(c1a, is_lin, is_scrgb);
+                if (min(l1_3(c1_g, r0_g), l1_3(c1_g, r1_g)) > 0.030) {
+                    src_min_eA = l1_3(c1_g, to_guide(textureLod(t0, uv1a, 0.0).rgb, is_lin, is_scrgb));
                 }
             }
             wA = wa0 + wa1;
@@ -302,40 +473,42 @@ void main() {
         }
 
         // Evaluate Layer B ONLY when the network assigned it meaningful softmax weight
-        // (never invoke unsupervised wB~0 flow on high-contrast white edges!).
         vec3 colB = vec3(0.0);
         float wB = 0.0;
-        float derrB = 1.0;
+        float eff_derrB = 0.0;
         bool hasB = false;
         bool hasErrB = false;
+        float src_min_eB = 1.0;
+
         if (w0b + w1b > 0.015) {
-            vec4 flB = edge_bilat ? fetch_bilat(t3, p00, p10, p01, p11, bw) : textureLod(t3, uv, 0.0);
+            vec4 flB = use_bilat ? fetch_bilat(t3, p00, p10, p01, p11, bw) : textureLod(t3, uv, 0.0);
             vec2 uv0b = sat2(uv + flB.xy * sc0 + quad_uv);
             vec2 uv1b = sat2(uv + flB.zw * sc1 + quad_uv);
             bool u0b = (w0b > 0.005);
             bool u1b = (w1b > 0.005);
-            vec3 c0b = u0b ? textureLod(t0, uv0b, 0.0).rgb : vec3(0.0);
-            vec3 c1b = u1b ? textureLod(t1, uv1b, 0.0).rgb : vec3(0.0);
+            vec3 c0b = u0b ? safe_rgb(textureLod(t0, uv0b, 0.0).rgb, is_scrgb) : vec3(0.0);
+            vec3 c1b = u1b ? safe_rgb(textureLod(t1, uv1b, 0.0).rgb, is_scrgb) : vec3(0.0);
             float wb0 = u0b ? w0b : 0.0;
             float wb1 = u1b ? w1b : 0.0;
 
             if (u0b && u1b) {
                 hasErrB = true;
-                vec3 c0b_c = clamp(c0b, vec3(0.0), vec3(1.0));
-                vec3 c1b_c = clamp(c1b, vec3(0.0), vec3(1.0));
-                vec3 dvb = abs(c0b_c - c1b_c);
-                derrB = (dvb.r + dvb.g + dvb.b) * 0.3333333;
+                vec3 c0b_g = to_guide(c0b, is_lin, is_scrgb);
+                vec3 c1b_g = to_guide(c1b, is_lin, is_scrgb);
+                float derrB = l1_3(c0b_g, c1b_g);
 
-                suppress_static_ghosts(c0b_c, c1b_c, uv0b, uv1b, derrB, hud_lock, r0_c, r1_c, wb0, wb1);
+                float e0b = 1.0, e1b = 1.0;
+                suppress_static_ghosts(c0b_g, c1b_g, uv0b, uv1b, derrB, raw_err, hud_lock, is_lin, is_scrgb, r0_g, r1_g, wb0, wb1, e0b, e1b);
 
                 if (derrB > 0.05) {
                     vec2 fb_at_0 = textureLod(t3, uv0b, 0.0).xy;
                     vec2 fb_at_1 = textureLod(t3, uv1b, 0.0).zw;
                     float fcb0 = length(fb_at_0 - flB.xy);
                     float fcb1 = length(fb_at_1 - flB.zw);
+                    float fcb_thr = max(1.1, 0.30 * max(length(flB.xy), length(flB.zw)));
                     float fcb_gap = abs(fcb0 - fcb1);
-                    if (fcb_gap > 0.55) {
-                        float occ_wb = sat((derrB - 0.05) * 14.0) * sat((fcb_gap - 0.55) * 0.85);
+                    if (fcb_gap > fcb_thr && min(fcb0, fcb1) < max(0.75, 0.50 * fcb_thr)) {
+                        float occ_wb = sat((derrB - 0.05) * 14.0) * sat((fcb_gap - fcb_thr) * 0.55);
                         if (fcb0 > fcb1) {
                             wb0 *= (1.0 - occ_wb);
                         } else {
@@ -345,18 +518,32 @@ void main() {
                 }
 
                 if (derrB > 0.08) {
-                    float gapB = abs(wb0 - wb1) / max(wb0 + wb1, 1e-4);
+                    float vb0 = wb0 / max(om_a, 1e-3);
+                    float vb1 = wb1 / max(a,    1e-3);
+                    float gapB = abs(vb0 - vb1) / max(vb0 + vb1, 1e-4);
                     if (gapB > 0.22) {
                         float sharpenB = 0.85 * sat((gapB - 0.22) * 3.5) * sat((derrB - 0.08) * 6.0);
-                        if (wb0 > wb1) {
+                        if (vb0 > vb1) {
                             wb1 *= (1.0 - sharpenB);
                         } else {
                             wb0 *= (1.0 - sharpenB);
                         }
                     }
                 }
-            } else {
-                derrB = 0.0;
+
+                float wsumB = max(wb0 + wb1, 1e-4);
+                eff_derrB = derrB * (2.0 * min(wb0, wb1) / wsumB);
+                src_min_eB = (wb0 * e0b + wb1 * e1b) / wsumB;
+            } else if (u0b && raw_err < 0.14) {
+                vec3 c0b_g = to_guide(c0b, is_lin, is_scrgb);
+                if (min(l1_3(c0b_g, r0_g), l1_3(c0b_g, r1_g)) > 0.030) {
+                    src_min_eB = l1_3(c0b_g, to_guide(textureLod(t1, uv0b, 0.0).rgb, is_lin, is_scrgb));
+                }
+            } else if (u1b && raw_err < 0.14) {
+                vec3 c1b_g = to_guide(c1b, is_lin, is_scrgb);
+                if (min(l1_3(c1b_g, r0_g), l1_3(c1b_g, r1_g)) > 0.030) {
+                    src_min_eB = l1_3(c1b_g, to_guide(textureLod(t0, uv1b, 0.0).rgb, is_lin, is_scrgb));
+                }
             }
 
             wB = wb0 + wb1;
@@ -366,84 +553,98 @@ void main() {
             }
         }
 
-        // Combine Layer A and Layer B smoothly; only suppress the losing layer on strong disagreement.
+        // Smooth continuous Layer A / Layer B combination using post-rejection residual error (no 65% boolean cliff!)
         float win_derr = 0.0;
+        float src_min_e = 1.0;
         if (hasA && hasB) {
-            vec3 ab_v = abs(clamp(colA, vec3(0.0), vec3(1.0)) - clamp(colB, vec3(0.0), vec3(1.0)));
+            vec3 ab_v = abs(to_guide(colA, is_lin, is_scrgb) - to_guide(colB, is_lin, is_scrgb));
             float ab_diff = (ab_v.r + ab_v.g + ab_v.b) * 0.3333333;
             float sep_w = 0.80 * sat((ab_diff - 0.12) * 8.0);
-            bool preferB = (hasErrA && hasErrB && abs(derrA - derrB) > 0.04)
-                ? (derrB < derrA)
-                : (wB > wA);
-            float eA = preferB ? wA * (1.0 - sep_w) : wA;
-            float eB = preferB ? wB : wB * (1.0 - sep_w);
+            float w_prefB = wB / max(wA + wB, 1e-4);
+            float prefB = w_prefB;
+            if (hasErrA && hasErrB) {
+                float err_pref = smoothstep(-0.05, 0.05, eff_derrA - eff_derrB);
+                prefB = mix(w_prefB, err_pref, sat(abs(eff_derrA - eff_derrB) * 16.0));
+            }
+            float eA = wA * (1.0 - sep_w * prefB);
+            float eB = wB * (1.0 - sep_w * (1.0 - prefB));
             float es = max(eA + eB, 1e-4);
             out_col = (colA * eA + colB * eB) / es;
-            win_derr = ((hasErrA ? derrA : 0.0) * eA + (hasErrB ? derrB : 0.0) * eB) / es;
+            win_derr = ((hasErrA ? eff_derrA : 0.0) * eA + (hasErrB ? eff_derrB : 0.0) * eB) / es;
+            src_min_e = (src_min_eA * eA + src_min_eB * eB) / es;
         } else if (hasA) {
             out_col = colA;
-            win_derr = hasErrA ? derrA : 0.0;
+            win_derr = hasErrA ? eff_derrA : 0.0;
+            src_min_e = src_min_eA;
         } else if (hasB) {
             out_col = colB;
-            win_derr = hasErrB ? derrB : 0.0;
+            win_derr = hasErrB ? eff_derrB : 0.0;
+            src_min_e = src_min_eB;
         } else {
-            out_col = raw1;
+            out_col = mix(raw0, raw1, a);
             win_derr = 0.0;
+            src_min_e = 0.0;
         }
 
-        // Universal static-object & logo edge stabilizer:
-        // Protects arbitrary-width static HUD, title logos, and static 3D foregrounds (e.g. chase-cam
-        // car) even when optical flow leaks background motion onto them and both warped taps land
-        // off-object (derr ~ 0). Distinguishes torn static objects from fast-moving objects crossing
-        // a uniform static background at t=alpha via:
-        //   (1) 4-tap +-4px spatial edge contrast at uv (flat background has local_edge ~ 0), and
-        //   (2) source-stationarity min(e0a, e1a) (a fast object crossing at t=alpha has huge e0 & e1).
-        vec3 re_v = abs(r0_c - r1_c);
-        float raw_err = (re_v.r + re_v.g + re_v.b) * 0.3333333;
-        vec3 o_c = clamp(out_col, vec3(0.0), vec3(1.0));
-        vec3 wd0 = abs(o_c - r0_c);
-        vec3 wd1 = abs(o_c - r1_c);
+        // Universal static-object & logo edge stabilizer (in perceptual guide space):
+        // Protects arbitrary-width static HUD, title logos, and static 3D foregrounds (e.g. chase-cam car)
+        // WITHOUT erasing fast-moving objects/projectiles crossing a static textured background!
+        vec3 o_g = to_guide(out_col, is_lin, is_scrgb);
+        vec3 wd0 = abs(o_g - r0_g);
+        vec3 wd1 = abs(o_g - r1_g);
         float warp_diff = min(wd0.r + wd0.g + wd0.b, wd1.r + wd1.g + wd1.b) * 0.3333333;
 
-        if (raw_err < 0.14 && warp_diff > 0.04) {
-            float src_min_e = 1.0;
-            if (has_uv0a) {
-                vec3 s0v = abs(c0a_saved - clamp(textureLod(t1, uv0a_saved, 0.0).rgb, vec3(0.0), vec3(1.0)));
-                src_min_e = min(src_min_e, (s0v.r + s0v.g + s0v.b) * 0.3333333);
-            }
-            if (has_uv1a) {
-                vec3 s1v = abs(c1a_saved - clamp(textureLod(t0, uv1a_saved, 0.0).rgb, vec3(0.0), vec3(1.0)));
-                src_min_e = min(src_min_e, (s1v.r + s1v.g + s1v.b) * 0.3333333);
-            }
+        float hud_gate = 0.0;
+        if (raw_err < 0.14 && warp_diff > 0.035) {
             float src_not_flying = sat((0.075 - src_min_e) * 20.0);
-
             float lock_w = 0.0;
-            // (A) Solid static pixel or static object edge (raw_err < 0.04)
+
+            // (A) Solid static pixel or static foreground edge over moving background (raw_err < 0.04):
+            //     Gate local_edge by neighborhood motion / warp disagreement / UI prob so fast objects
+            //     flying across a static textured wall (nbr_motion ~ 0, src_not_flying ~ 0) are NEVER erased!
             if (raw_err < 0.04) {
                 vec2 step4 = vec2(4.0) / pc.uRes;
-                vec3 nL = clamp(textureLod(t1, sat2(uv - vec2(step4.x, 0.0)), 0.0).rgb, vec3(0.0), vec3(1.0));
-                vec3 nR = clamp(textureLod(t1, sat2(uv + vec2(step4.x, 0.0)), 0.0).rgb, vec3(0.0), vec3(1.0));
-                vec3 nU = clamp(textureLod(t1, sat2(uv - vec2(0.0, step4.y)), 0.0).rgb, vec3(0.0), vec3(1.0));
-                vec3 nD = clamp(textureLod(t1, sat2(uv + vec2(0.0, step4.y)), 0.0).rgb, vec3(0.0), vec3(1.0));
-                vec3 dl = abs(r1_c - nL); vec3 dr = abs(r1_c - nR);
-                vec3 du = abs(r1_c - nU); vec3 dd = abs(r1_c - nD);
+                vec2 uvL = sat2(uv - vec2(step4.x, 0.0));
+                vec2 uvR = sat2(uv + vec2(step4.x, 0.0));
+                vec2 uvU = sat2(uv - vec2(0.0, step4.y));
+                vec2 uvD = sat2(uv + vec2(0.0, step4.y));
+
+                vec3 nL = to_guide(textureLod(t1, uvL, 0.0).rgb, is_lin, is_scrgb);
+                vec3 nR = to_guide(textureLod(t1, uvR, 0.0).rgb, is_lin, is_scrgb);
+                vec3 nU = to_guide(textureLod(t1, uvU, 0.0).rgb, is_lin, is_scrgb);
+                vec3 nD = to_guide(textureLod(t1, uvD, 0.0).rgb, is_lin, is_scrgb);
+                vec3 dl = abs(r1_g - nL); vec3 dr = abs(r1_g - nR);
+                vec3 du = abs(r1_g - nU); vec3 dd = abs(r1_g - nD);
                 float local_edge = max(
                     max(dl.r + dl.g + dl.b, dr.r + dr.g + dr.b),
                     max(du.r + du.g + du.b, dd.r + dd.g + dd.b)
                 ) * 0.3333333;
-                float edge_or_solid = max(sat((local_edge - 0.04) * 16.0), src_not_flying);
+
+                vec3 mL = abs(textureLod(td0, uvL, 0.0).rgb - textureLod(td1, uvL, 0.0).rgb);
+                vec3 mR = abs(textureLod(td0, uvR, 0.0).rgb - textureLod(td1, uvR, 0.0).rgb);
+                vec3 mU = abs(textureLod(td0, uvU, 0.0).rgb - textureLod(td1, uvU, 0.0).rgb);
+                vec3 mD = abs(textureLod(td0, uvD, 0.0).rgb - textureLod(td1, uvD, 0.0).rgb);
+                float nbr_motion = max(
+                    max(mL.r + mL.g + mL.b, mR.r + mR.g + mR.b),
+                    max(mU.r + mU.g + mU.b, mD.r + mD.g + mD.b)
+                ) * 0.3333333;
+
+                float bg_moving = max(
+                    sat((nbr_motion - 0.03) * 20.0),
+                    max(sat((win_derr - 0.045) * 18.0), sat((aux.z - 0.15) * 4.0))
+                );
+                hud_gate = max(bg_moving, src_not_flying);
+                float edge_or_solid = max(sat((local_edge - 0.04) * 16.0) * bg_moving, src_not_flying);
                 lock_w = sat((0.040 - raw_err) * 35.0) * sat((warp_diff - 0.04) * 16.0) * edge_or_solid;
             }
-            // (B) 1-2px semi-transparent / anti-aliased static logo border over moving background:
-            //     only fires when warp tore the pixel > 2.2x harder than actual frame change AND
-            //     the warped source came from stationary background (never a flying moving object!).
+            // (B) 1-2px semi-transparent / anti-aliased static logo border over moving background
             if (warp_diff > max(0.14, raw_err * 2.2) && src_not_flying > 0.01) {
                 float border_w = sat((0.14 - raw_err) * 12.0)
                                * sat((warp_diff - max(0.14, raw_err * 2.2)) * 8.0)
                                * src_not_flying;
                 lock_w = max(lock_w, border_w);
             }
-            // (C) Warp-failure static recovery when dual taps strongly disagree on a stationary pixel
+            // (C) Warp-failure static recovery when dual taps still disagree post-rejection on a stationary pixel
             if (win_derr > 0.08 && raw_err < 0.025) {
                 float rec_w = sat((win_derr - 0.08) * 12.0) * sat((0.025 - raw_err) * 60.0);
                 lock_w = max(lock_w, rec_w);
@@ -454,15 +655,14 @@ void main() {
         }
 
         if (hud_lock) {
-            // Apply learned HUD/UI mask ONLY on genuinely static pixels (prevents double-exposure
-            // blur on swaying first-person weapons/tools while keeping bars, text & minimaps locked).
+            // Apply learned HUD/UI mask ONLY on genuinely static pixels, blending smoothly toward mix(raw0, raw1, a)
             if (aux.z > 0.22) {
                 float static_ok = sat((0.045 - raw_err) * 32.0);
                 float ui_w = smoothstep(0.22, 0.72, aux.z) * static_ok;
-                out_col = mix(out_col, raw1, ui_w);
+                out_col = mix(out_col, mix(raw0, raw1, a), ui_w);
             }
-            // Plus 1:1 full-res thin crosshair / static edge lock
-            out_col = lock_thin_static_hud(out_col, uv, raw0, raw1);
+            // Plus 1:1 full-res thin crosshair / static edge lock (gated by hud_gate so static walls never punch holes!)
+            out_col = lock_thin_static_hud(out_col, uv, raw0, raw1, a, r1_g, raw_err, warp_diff, hud_gate);
         }
     }
 

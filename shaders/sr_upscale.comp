@@ -1,17 +1,18 @@
 #version 450
-// Ally FrameGen — Virtual-Swapchain Neural + Spatial Upscaling Compute Shader (Stage 1 + Stage 2 NPU)
+// XDNA Omni — Virtual-Swapchain Neural + Spatial Upscaling Compute Shader (Stage 1 + Stage 2 NPU)
 //
 // Stage 1: Anti-ringing 5-tap hardware-bilinear Catmull-Rom bicubic + hue-preserving RCAS
-//          contrast-adaptive sharpening (1 single compute pass, ~0.38-0.50 ms @ 1080p on Radeon 890M).
-// Stage 2: Unpacks NCHW [27, 360, 640] signed INT8 XDNA 2 NPU companded residuals directly from
-//          binding 2 (SSBO, zero CPU swizzle / zero DepthToSpace on NPU!) and adds them in perceptual
-//          sRGB space on top of the exact Catmull-Rom base when (uFlags & 4u) != 0u.
+//          contrast-adaptive sharpening (64x4 WG for linear L2 streaming across 11.06 MB 1440p SSBO).
+// Stage 2: Unpacks NCHW [27, 360, 640] (1.5x->1080p), [48, 270, 480] (2.0x->1080p), or
+//          [48, 360, 640] (2.0x->1440p) signed INT8 XDNA 2 NPU companded residuals directly from
+//          binding 2 in exact perceptual sRGB space (with raw 2x2 texel anti-ringing envelope so
+//          1px HUD text keeps full white/black dynamic range while flat regions stay zero-ringing).
 //
 // Clean-room GLSL 450 implementation (MIT License)
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform sampler2D lrTex; // Game LR frame (linear sampler)
+layout(set = 0, binding = 0) uniform sampler2D lrTex; // Game LR frame (UNORM view for *_SRGB -> exact perceptual sRGB!)
 
 #ifdef OUT_FMT_RGBA16F
 layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D outImg;
@@ -28,7 +29,9 @@ layout(push_constant) uniform Push {
     vec2  uLrRes;
     vec2  uHrRes;
     float uSharpness; // 0.0 .. 1.0 (RCAS strength)
-    uint  uFlags;     // bit0=split_screen, bit1=hdr_unclamped, bit2=has_npu_res, bit3=is_srgb_linear, bit4=is_npu_2x, bit5=is_npu_1440p
+    uint  uFlags;     // bit0=split_screen, bit1=hdr_unclamped (scRGB), bit2=has_npu_res,
+                      // bit3=out_is_linear_srgb, bit4=is_npu_2x, bit5=is_npu_1440p,
+                      // bit6=lr_is_linear_srgb (fallback if UNORM alias view unavailable)
 } pc;
 
 float luma(vec3 c) {
@@ -36,14 +39,14 @@ float luma(vec3 c) {
 }
 
 vec3 lin_to_srgb(vec3 x) {
-    vec3 c = max(x, vec3(0.0));
+    vec3 c = clamp(x, vec3(0.0), vec3(1.0));
     vec3 lo = c * 12.92;
     vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
     return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
 }
 
 vec3 srgb_to_lin(vec3 x) {
-    vec3 c = max(x, vec3(0.0));
+    vec3 c = clamp(x, vec3(0.0), vec3(1.0));
     vec3 lo = c / 12.92;
     vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
     return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
@@ -75,8 +78,8 @@ vec3 decode_npu_residual_3x3(ivec2 px, uint sr_w, uint sr_h) {
     return sign(q) * (0.08 * aq + 0.42 * aq * aq);
 }
 
-// Bit-exact match to unpack_4x4_residual() + decode_sr_residual() in train_omni/model_omni_2x.py:
-//   NCHW [48, 270, 480] -> 4x4 HR sub-pixels per S2D(2) cell (960x540 -> 1920x1080 exact 2.0x).
+// Bit-exact match to unpack_4x4_residual() + decode_sr_residual() in train_omni/model_omni_{2x,1440p}.py:
+//   NCHW [48, sr_h, sr_w] -> 4x4 HR sub-pixels per S2D(2) cell.
 vec3 decode_npu_residual_4x4(ivec2 px, uint sr_w, uint sr_h) {
     uint bx = min(uint(px.x >> 2), sr_w - 1u);
     uint by = min(uint(px.y >> 2), sr_h - 1u);
@@ -94,16 +97,16 @@ vec3 decode_npu_residual_4x4(ivec2 px, uint sr_w, uint sr_h) {
     return sign(q) * (0.08 * aq + 0.42 * aq * aq);
 }
 
-vec3 safe_rgb(vec3 c) {
-    vec3 clamped = clamp(c, vec3(0.0), vec3(65504.0));
+vec3 safe_rgb(vec3 c, bool allow_neg) {
+    vec3 lo = allow_neg ? vec3(-65504.0) : vec3(0.0);
+    vec3 clamped = clamp(c, lo, vec3(65504.0));
     return mix(clamped, vec3(0.0), isnan(c));
 }
 
 // Fast 5-tap hardware-bilinear Catmull-Rom bicubic (Filmic/Jimenez) with soft anti-ringing clamp.
-// Also outputs the local 5-tap LR min/max envelope so Stage 2 NPU residuals cannot introduce
-// white/dark ringing halos outside flat high-contrast boundaries (especially visible in HDR10 PQ).
-// Bit-exact match to catmull_rom_5tap_torch() in train_sr/model_sr.py.
-vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr, out vec3 out_mn, out vec3 out_mx) {
+// Outputs the RAW 2x2 LR texel min/max envelope (not bilinearly pre-averaged taps!) so flat regions
+// stay strictly zero-overshoot while 1px white/black HUD text keeps its full [0, 1] dynamic range.
+vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr, bool allow_neg, out vec3 out_mn, out vec3 out_mx) {
     vec2 pos = uv * lr_res;
     vec2 center_pos = floor(pos - vec2(0.5)) + vec2(0.5);
     vec2 f  = pos - center_pos;
@@ -122,11 +125,11 @@ vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr, out vec3 out_mn,
     vec2 tc3  = clamp((center_pos + vec2(2.0)) * inv_lr, vec2(0.0), vec2(1.0));
     vec2 tc12 = clamp((center_pos + o12)       * inv_lr, vec2(0.0), vec2(1.0));
 
-    vec3 c_top = safe_rgb(textureLod(lrTex, vec2(tc12.x, tc0.y),  0.0).rgb);
-    vec3 c_lft = safe_rgb(textureLod(lrTex, vec2(tc0.x,  tc12.y), 0.0).rgb);
-    vec3 c_mid = safe_rgb(textureLod(lrTex, vec2(tc12.x, tc12.y), 0.0).rgb);
-    vec3 c_rgt = safe_rgb(textureLod(lrTex, vec2(tc3.x,  tc12.y), 0.0).rgb);
-    vec3 c_bot = safe_rgb(textureLod(lrTex, vec2(tc12.x, tc3.y),  0.0).rgb);
+    vec3 c_top = safe_rgb(textureLod(lrTex, vec2(tc12.x, tc0.y),  0.0).rgb, allow_neg);
+    vec3 c_lft = safe_rgb(textureLod(lrTex, vec2(tc0.x,  tc12.y), 0.0).rgb, allow_neg);
+    vec3 c_mid = safe_rgb(textureLod(lrTex, vec2(tc12.x, tc12.y), 0.0).rgb, allow_neg);
+    vec3 c_rgt = safe_rgb(textureLod(lrTex, vec2(tc3.x,  tc12.y), 0.0).rgb, allow_neg);
+    vec3 c_bot = safe_rgb(textureLod(lrTex, vec2(tc12.x, tc3.y),  0.0).rgb, allow_neg);
 
     float k_top = w12.x * w0.y;
     float k_lft = w0.x  * w12.y;
@@ -137,49 +140,91 @@ vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr, out vec3 out_mn,
     vec3 col = (c_top * k_top + c_lft * k_lft + c_mid * k_mid + c_rgt * k_rgt + c_bot * k_bot)
              / max(k_top + k_lft + k_mid + k_rgt + k_bot, 1e-5);
 
-    out_mn = min(c_mid, min(min(c_top, c_bot), min(c_lft, c_rgt)));
-    out_mx = max(c_mid, max(max(c_top, c_bot), max(c_lft, c_rgt)));
-    vec3 margin = (out_mx - out_mn) * 0.08;
-    return clamp(col, max(out_mn - margin, vec3(0.0)), out_mx + margin);
+    // Raw 2x2 LR neighborhood min/max (all 4 texels are already hot in L1 from tc12!)
+    ivec2 max_lr = max(ivec2(lr_res) - ivec2(1), ivec2(0));
+    ivec2 p0 = clamp(ivec2(floor(pos - vec2(0.5))), ivec2(0), max_lr);
+    ivec2 p1 = min(p0 + ivec2(1), max_lr);
+    vec3 r00 = safe_rgb(texelFetch(lrTex, ivec2(p0.x, p0.y), 0).rgb, allow_neg);
+    vec3 r10 = safe_rgb(texelFetch(lrTex, ivec2(p1.x, p0.y), 0).rgb, allow_neg);
+    vec3 r01 = safe_rgb(texelFetch(lrTex, ivec2(p0.x, p1.y), 0).rgb, allow_neg);
+    vec3 r11 = safe_rgb(texelFetch(lrTex, ivec2(p1.x, p1.y), 0).rgb, allow_neg);
+
+    out_mn = min(min(r00, r10), min(r01, r11));
+    out_mx = max(max(r00, r10), max(r01, r11));
+
+    vec3 cr_mn = min(out_mn, min(min(c_top, c_bot), min(c_lft, c_rgt)));
+    vec3 cr_mx = max(out_mx, max(max(c_top, c_bot), max(c_lft, c_rgt)));
+    vec3 margin = (cr_mx - cr_mn) * 0.08;
+    // On scRGB, preserve genuine wide-gamut negative channels without letting Catmull-Rom lobes
+    // push non-negative pixels below 0.0 (which creates cyan/magenta wide-gamut chroma rings).
+    vec3 lo = allow_neg ? max(cr_mn - margin, min(cr_mn, vec3(0.0))) : max(cr_mn - margin, vec3(0.0));
+    return clamp(col, lo, cr_mx + margin);
 }
 
 // Hue-preserving contrast-adaptive sharpening (RCAS-style) at HR pixel spacing.
 vec3 apply_rcas(vec3 center, vec2 uv, vec2 inv_hr, float sharpness, bool hdr_unclamped) {
-    vec3 n = safe_rgb(textureLod(lrTex, clamp(uv + vec2(0.0, -inv_hr.y), vec2(0.0), vec2(1.0)), 0.0).rgb);
-    vec3 s = safe_rgb(textureLod(lrTex, clamp(uv + vec2(0.0,  inv_hr.y), vec2(0.0), vec2(1.0)), 0.0).rgb);
-    vec3 w = safe_rgb(textureLod(lrTex, clamp(uv + vec2(-inv_hr.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb);
-    vec3 e = safe_rgb(textureLod(lrTex, clamp(uv + vec2( inv_hr.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb);
+    vec3 n = safe_rgb(textureLod(lrTex, clamp(uv + vec2(0.0, -inv_hr.y), vec2(0.0), vec2(1.0)), 0.0).rgb, hdr_unclamped);
+    vec3 s = safe_rgb(textureLod(lrTex, clamp(uv + vec2(0.0,  inv_hr.y), vec2(0.0), vec2(1.0)), 0.0).rgb, hdr_unclamped);
+    vec3 w = safe_rgb(textureLod(lrTex, clamp(uv + vec2(-inv_hr.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb, hdr_unclamped);
+    vec3 e = safe_rgb(textureLod(lrTex, clamp(uv + vec2( inv_hr.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb, hdr_unclamped);
 
-    float lc = luma(center);
-    float ln = luma(n);
-    float ls = luma(s);
-    float lw = luma(w);
-    float le = luma(e);
+    float lc = max(luma(center), 0.0);
+    float ln = max(luma(n), 0.0);
+    float ls = max(luma(s), 0.0);
+    float lw = max(luma(w), 0.0);
+    float le = max(luma(e), 0.0);
+
+    float sh = clamp(sharpness, 0.0, 1.0);
+    if (hdr_unclamped) {
+        // Log2-luminance contrast-adaptive sharpening: free of Reinhard asymptote blowups,
+        // strictly hue/chroma-preserving (multiplicative gain), and exact identity on flat regions.
+        if (sh <= 0.005 || lc <= 1e-4) {
+            return clamp(center, vec3(-65504.0), vec3(65504.0));
+        }
+        const float eps = 0.015625; // 1/64 (~1.25 nits in scRGB)
+        float gc = log2(lc + eps);
+        float gn = log2(ln + eps);
+        float gs = log2(ls + eps);
+        float gw = log2(lw + eps);
+        float ge = log2(le + eps);
+
+        float g_mn = min(gc, min(min(gn, gs), min(gw, ge)));
+        float g_mx = max(gc, max(max(gn, gs), max(gw, ge)));
+        float span = max(g_mx - g_mn, 0.0);
+
+        float lap = gc - 0.25 * (gn + gs + gw + ge);
+        float adapt = 1.0 / (1.0 + 0.75 * span);
+        float max_stops = 0.28 * sh;
+        float raw_d = lap * (0.65 * sh) * adapt;
+        float delta_g = (max_stops * raw_d) / (max_stops + abs(raw_d) + 1e-6);
+
+        float sharp_l = max(exp2(gc + delta_g) - eps, 0.0);
+        float gain = clamp(sharp_l / lc, 0.75, 1.28);
+        return clamp(center * gain, vec3(-65504.0), vec3(65504.0));
+    }
 
     float mn4 = min(min(ln, ls), min(lw, le));
     float mx4 = max(max(ln, ls), max(lw, le));
     float mn  = min(mn4, lc);
     float mx  = max(mx4, lc);
-
-    float amp;
-    float peak;
-    if (hdr_unclamped) {
-        // Reinhard-compressed luma keeps RCAS active smoothly across HDR highlights (> 1.0)
-        float t_mn = mn / (1.0 + mn);
-        float t_mx = mx / (1.0 + mx);
-        amp = clamp(min(t_mn, max(1.0 - t_mx, 0.0)) / max(t_mx, 1e-4), 0.0, 1.0);
-        peak = max(mx, 1.0);
-    } else {
-        peak = 1.0;
-        amp = clamp(min(mn, max(1.0 - mx, 0.0)) / max(mx, 1e-4), 0.0, 1.0);
-    }
-    float lobe = -sqrt(amp) * mix(0.0, 0.185, clamp(sharpness, 0.0, 1.0));
+    float amp = clamp(min(mn, max(1.0 - mx, 0.0)) / max(mx, 1e-4), 0.0, 1.0);
+    float lobe = -sqrt(amp) * mix(0.0, 0.185, sh);
 
     float avg_cross = (ln + ls + lw + le);
     float sharp_l = (avg_cross * lobe + lc) / max(4.0 * lobe + 1.0, 1e-4);
-    float dl = clamp(sharp_l - lc, -0.22 * peak, 0.22 * peak);
-    vec3 res = center + vec3(dl);
-    return hdr_unclamped ? clamp(res, vec3(0.0), vec3(65504.0)) : clamp(res, vec3(0.0), vec3(1.0));
+    float dl = clamp(sharp_l - lc, -0.22, 0.22);
+    return clamp(center + vec3(dl), vec3(0.0), vec3(1.0));
+}
+
+// Smooth monotonic perceptual Reinhard <-> linear scRGB transform (exact inverse, symmetric above & below 1.0!)
+vec3 scrgb_to_perc(vec3 x) {
+    vec3 p = max(x, vec3(0.0));
+    return pow(clamp(p / (vec3(1.0) + p), vec3(0.0), vec3(0.999)), vec3(1.0 / 2.2));
+}
+
+vec3 perc_to_scrgb(vec3 s) {
+    vec3 t = clamp(pow(clamp(s, vec3(0.0), vec3(0.999546)), vec3(2.2)), vec3(0.0), vec3(0.999));
+    return t / max(vec3(1.0) - t, vec3(1e-3));
 }
 
 void main() {
@@ -192,38 +237,33 @@ void main() {
     vec2 inv_hr = vec2(1.0) / max(pc.uHrRes, vec2(1.0));
     vec2 uv = (vec2(px) + vec2(0.5)) * inv_hr;
 
-    bool split_on       = (pc.uFlags & 1u) != 0u;
-    bool hdr_unclamped  = (pc.uFlags & 2u) != 0u;
-    bool has_npu_res    = (pc.uFlags & 4u) != 0u;
-    bool is_srgb_linear = (pc.uFlags & 8u) != 0u;
-    bool is_npu_2x      = (pc.uFlags & 16u) != 0u;
-    bool is_npu_1440p   = (pc.uFlags & 32u) != 0u;
+    bool split_on           = (pc.uFlags & 1u)  != 0u;
+    bool hdr_unclamped      = (pc.uFlags & 2u)  != 0u;
+    bool has_npu_res        = (pc.uFlags & 4u)  != 0u;
+    bool out_is_linear_srgb = (pc.uFlags & 8u)  != 0u;
+    bool is_npu_2x          = (pc.uFlags & 16u) != 0u;
+    bool is_npu_1440p       = (pc.uFlags & 32u) != 0u;
+    bool lr_is_linear_srgb  = (pc.uFlags & 64u) != 0u;
 
     vec3 out_col;
     vec3 lr_mn = vec3(0.0);
     vec3 lr_mx = vec3(1.0);
     if (split_on && uv.x > 0.5) {
         if (has_npu_res) {
-            // Split-Screen Compare with NPU SR active: Left = NPU SR, Right = Stage 1 Catmull-Rom + RCAS
-            out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, lr_mn, lr_mx);
+            out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, hdr_unclamped, lr_mn, lr_mx);
             if (pc.uSharpness > 0.005) {
                 out_col = apply_rcas(out_col, uv, inv_hr, pc.uSharpness, hdr_unclamped);
             }
-            out_col = hdr_unclamped ? clamp(out_col, vec3(0.0), vec3(65504.0)) : clamp(out_col, vec3(0.0), vec3(1.0));
         } else {
-            // Split-Screen Compare in Spatial mode: Left = Catmull-Rom + RCAS, Right = raw bilinear
-            out_col = safe_rgb(textureLod(lrTex, uv, 0.0).rgb);
+            out_col = safe_rgb(textureLod(lrTex, uv, 0.0).rgb, hdr_unclamped);
         }
+        if (out_is_linear_srgb && !hdr_unclamped && !lr_is_linear_srgb) {
+            out_col = srgb_to_lin(out_col);
+        }
+        out_col = hdr_unclamped ? clamp(out_col, vec3(-65504.0), vec3(65504.0)) : clamp(out_col, vec3(0.0), vec3(1.0));
     } else {
-        out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, lr_mn, lr_mx);
+        out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, hdr_unclamped, lr_mn, lr_mx);
         if (has_npu_res) {
-            // Apply NPU companded residual in perceptual sRGB space (exact match to training!).
-            // Fixed NPU residual grids:
-            //   - 480x270 (4x4 -> 1080p) for Performance (540p/576p -> 1080p)
-            //   - 640x360 (3x3 -> 1080p) for Quality / TSR (720p -> 1080p)
-            //   - 640x360 (4x4 -> 1440p) for Native 1440p (720p/900p/1080p -> 1440p)
-            // For intermediate 16:9 game resolutions (e.g. 576p on 540p model, 900p on 720p->1440p model),
-            // scale the residual by the remaining frequency gap so native LR detail is never oversharpened.
             float model_h = is_npu_2x ? 540.0 : 720.0;
             float res_scale = clamp((pc.uHrRes.y - pc.uLrRes.y) / max(pc.uHrRes.y - model_h, 1.0), 0.35, 1.0);
             vec3 delta = (is_npu_1440p
@@ -231,41 +271,45 @@ void main() {
                 : (is_npu_2x
                     ? decode_npu_residual_4x4(px, 480u, 270u)
                     : decode_npu_residual_3x3(px, 640u, 360u))) * res_scale;
-            // Contrast-proportional local LR anti-ringing envelope: zero overshoot on flat areas
-            // (eliminates HDR10 PQ white ringing/shimmer outside logos) while keeping full edge
-            // and thin-text sharpening headroom where local LR contrast exists.
-            if (is_srgb_linear) {
-                vec3 mn_srgb = lin_to_srgb(clamp(lr_mn, vec3(0.0), vec3(1.0)));
-                vec3 mx_srgb = lin_to_srgb(clamp(lr_mx, vec3(0.0), vec3(1.0)));
+
+            if (hdr_unclamped) {
+                // scRGB wide-gamut & >1.0 highlights: compute the 10% anti-ringing envelope in LINEAR scRGB
+                // (never in Reinhard space, where adding +10% near s=1 hits the vertical asymptote!), then
+                // apply the NPU residual in Reinhard-perceptual space matching downscale_box.comp.
+                vec3 neg_part = min(out_col, vec3(0.0));
+                vec3 pos_mn = max(lr_mn, vec3(0.0));
+                vec3 pos_mx = max(lr_mx, vec3(0.0));
+                vec3 m_lin  = (pos_mx - pos_mn) * 0.10;
+                vec3 lo_p = scrgb_to_perc(max(pos_mn - m_lin, vec3(0.0)));
+                vec3 hi_p = scrgb_to_perc(min(pos_mx + m_lin, vec3(65504.0)));
+                vec3 p_col = clamp(scrgb_to_perc(out_col) + delta, lo_p, hi_p);
+                out_col = perc_to_scrgb(p_col) + neg_part;
+            } else if (lr_is_linear_srgb) {
+                // Fallback when lrTex could not use a paired *_UNORM view
+                vec3 mn_srgb = lin_to_srgb(lr_mn);
+                vec3 mx_srgb = lin_to_srgb(lr_mx);
                 vec3 m_srgb  = (mx_srgb - mn_srgb) * 0.10;
-                if (hdr_unclamped) {
-                    // Preserve scRGB HDR headroom > 1.0 while applying trained perceptual residual in [0, 1]
-                    vec3 sdr_base = clamp(out_col, vec3(0.0), vec3(1.0));
-                    vec3 hdr_excess = max(out_col - sdr_base, vec3(0.0));
-                    vec3 srgb_col = clamp(lin_to_srgb(sdr_base) + delta,
-                                          max(mn_srgb - m_srgb, vec3(0.0)),
-                                          min(mx_srgb + m_srgb, vec3(1.0)));
-                    out_col = srgb_to_lin(srgb_col) + hdr_excess;
-                } else {
-                    vec3 srgb_col = clamp(lin_to_srgb(out_col) + delta,
-                                          max(mn_srgb - m_srgb, vec3(0.0)),
-                                          min(mx_srgb + m_srgb, vec3(1.0)));
-                    out_col = srgb_to_lin(srgb_col);
-                }
+                vec3 srgb_col = clamp(lin_to_srgb(out_col) + delta,
+                                      max(mn_srgb - m_srgb, vec3(0.0)),
+                                      min(mx_srgb + m_srgb, vec3(1.0)));
+                out_col = out_is_linear_srgb ? srgb_to_lin(srgb_col) : srgb_col;
             } else {
+                // Fast exact perceptual sRGB / HDR10 PQ path (true sRGB UNORM sampling -> 0 edge bloat!)
                 vec3 m_lr = (lr_mx - lr_mn) * 0.10;
-                vec3 lo_lr = max(lr_mn - m_lr, vec3(0.0));
-                vec3 hi_lr = hdr_unclamped ? min(lr_mx + m_lr, vec3(65504.0)) : min(lr_mx + m_lr, vec3(1.0));
-                out_col = clamp(out_col + delta, lo_lr, hi_lr);
+                vec3 s_col = clamp(out_col + delta,
+                                   max(lr_mn - m_lr, vec3(0.0)),
+                                   min(lr_mx + m_lr, vec3(1.0)));
+                out_col = out_is_linear_srgb ? srgb_to_lin(s_col) : s_col;
             }
-            // Note: Do NOT run lrTex-sampled RCAS on top of NPU SR — XDNA-TSR already reconstructs
-            // crisp 1080p edges, and diffing sharp NPU pixels against blurry 720p lrTex adds ringing halos!
         } else {
             if (pc.uSharpness > 0.005) {
                 out_col = apply_rcas(out_col, uv, inv_hr, pc.uSharpness, hdr_unclamped);
             }
+            if (out_is_linear_srgb && !hdr_unclamped && !lr_is_linear_srgb) {
+                out_col = srgb_to_lin(out_col);
+            }
         }
-        out_col = hdr_unclamped ? clamp(out_col, vec3(0.0), vec3(65504.0)) : clamp(out_col, vec3(0.0), vec3(1.0));
+        out_col = hdr_unclamped ? clamp(out_col, vec3(-65504.0), vec3(65504.0)) : clamp(out_col, vec3(0.0), vec3(1.0));
     }
 
     if (split_on && abs(float(px.x) - pc.uHrRes.x * 0.5) < 1.5) {

@@ -42,10 +42,28 @@ jobs:
           curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
             | tar -xz --strip-components=1 -C /tmp/ort
 
-      - name: Compile SPIR-V compute shaders
+      - name: Compile SPIR-V compute shaders and verify headers
         run: |
           python3 tools/gen_spv_header.py shaders/dualpyr_4tap.comp layer/dualpyr_4tap_spv.hpp
           python3 tools/gen_spv_header.py shaders/sr_upscale.comp layer/sr_upscale_spv.hpp kSrUpscale
+          python3 tools/gen_spv_header.py --rgba8-only shaders/downscale_box.comp layer/downscale_box_spv.hpp kDownscaleBox
+          python3 -c '
+          import re
+          for hdr, syms in [
+              ("layer/dualpyr_4tap_spv.hpp", ["kDualpyrRgba8Spv", "kDualpyrRgba16fSpv"]),
+              ("layer/sr_upscale_spv.hpp", ["kSrUpscaleRgba8Spv", "kSrUpscaleRgba16fSpv"]),
+              ("layer/downscale_box_spv.hpp", ["kDownscaleBoxRgba8Spv"]),
+          ]:
+              txt = open(hdr, encoding="utf-8").read()
+              for s in syms:
+                  m = re.search(rf"{s}\[(\d*)\]\s*=\s*\{{([^}}]+)\}};", txt)
+                  assert m, f"Missing {s} in {hdr}"
+                  words = re.findall(r"0x[0-9a-fA-F]+", m.group(2))
+                  assert len(words) > 64 and words[0].lower() == "0x07230203", f"Bad SPIR-V in {hdr}:{s}"
+                  if m.group(1):
+                      assert len(words) == int(m.group(1)), f"Length mismatch in {hdr}:{s}"
+          print("All SPIR-V headers verified cleanly")
+          '
 
       - name: Build Vulkan implicit layer and NPU daemon
         run: make all ORT_DIR=/tmp/ort
@@ -83,6 +101,10 @@ jobs:
             echo "::error::ally-fg-npud missing DT_NEEDED libonnxruntime.so.1"
             exit 1
           }
+          if readelf -d plugin/bin/ally-fg-npud | grep -Eq '\(NEEDED\).*\[(libX11|libXi|libxcb)'; then
+            echo "::error::ally-fg-npud must dlopen XCB/XInput at runtime, not link them"
+            exit 1
+          fi
 
       - name: Check Python sources compile
         run: python3 -m py_compile plugin/main.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
@@ -91,16 +113,30 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -v
           mkdir -p build
-          g++ -O2 -Wall -Wextra -std=c++17 -Ithird_party/include tests/test_vk_layer.cpp -o build/test_vk_layer -ldl
+          g++ -O2 -Wall -Wextra -std=c++17 -pthread -Ithird_party/include tests/test_vk_layer.cpp -o build/test_vk_layer -ldl
           ./build/test_vk_layer plugin/bin/libally_fg_vk.so
 
-      - name: Check plugin/dist/index.js and shell scripts parse
+      - name: Check plugin/dist/index.js, UI logic, and shell scripts
         run: |
           node --check plugin/dist/index.js
           bash -n tools/enable-steamos-npu.sh plugin/install.sh
+          sudo env PATH="$PATH" python3 -m unittest tests.test_backend.TestSteamOsNpuScript -v
 
-      - name: Build Decky plugin ZIP
-        run: python3 tools/build_zip.py
+      - name: Build and verify Decky plugin ZIP
+        run: |
+          python3 tools/build_zip.py
+          python3 -c '
+          import zipfile
+          with zipfile.ZipFile("build/ally-framegen.zip") as z:
+              names = set(z.namelist())
+              for req in ("ally-framegen/plugin.json", "ally-framegen/main.py", "ally-framegen/dist/index.js",
+                          "ally-framegen/bin/libally_fg_vk.so", "ally-framegen/bin/ally-fg-npud",
+                          "ally-framegen/models/xdna_omni_v1_640x360_int8.onnx"):
+                  assert req in names, f"Missing {req} in ZIP"
+              for info in z.infolist():
+                  assert info.create_system == 3, f"{info.filename} create_system={info.create_system}"
+          print("ZIP verification passed:", len(names), "entries")
+          '
 
       - uses: actions/upload-artifact@v7
         with:
@@ -167,5 +203,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          EXTRA_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" build/ally-framegen.zip build/ally-framegen.zip.sha256 \
-            --title "XDNA Omni $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag
+            --title "XDNA Omni $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag "${EXTRA_ARGS[@]}"

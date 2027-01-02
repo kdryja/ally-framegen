@@ -96,7 +96,7 @@ To control which upscaling tier activates, set the game's resolution (in-game or
 | **`1280×720` / `1600×900`** *(**Advanced → 1440p Upscale Target**)* | **`XDNA-Omni 1440p`** (`10.38 ms`) | Native `2560×1440` docked / external 1440p monitors |
 
 > [!NOTE]
-> Override env vars: `DISABLE_ALLY_FG=1` bypasses the layer completely for a game; `ALLY_FG=1` opts in non-Steam desktop Vulkan apps.
+> Override env vars: `DISABLE_ALLY_FG=1` bypasses the layer completely for a game; `ALLY_FG=1` / `ALLY_SR=1` opt in non-Steam desktop Vulkan apps. Games launched with `ENABLE_LSFG=1` / `LSFG_DLL_PATH` / `LSFG_PROCESS` are automatically skipped so XDNA Omni coexists cleanly with `lsfg-vk`.
 
 ---
 
@@ -104,23 +104,23 @@ To control which upscaling tier activates, set the game's resolution (in-game or
 
 ### Hardware
 
-Requires an **AMD XDNA 2 NPU** (`PCI 1022:17f0`) — e.g. **ROG Xbox Ally X / X20** (`Ryzen AI Z2 Extreme`), **Lenovo Legion Go 2** (`Z2 Extreme`), and **Ryzen AI 300 / Strix Point / Strix Halo** devices.
+Requires an **AMD XDNA 2 NPU** (`PCI 1022:17f0`) — e.g. **ROG Xbox Ally X / X20** (`Ryzen AI Z2 Extreme`) and **Ryzen AI 300 / Strix Point / Strix Halo** handhelds &amp; mini-PCs.
 
-*Not supported:* 2024 ROG Ally / Ally X (`Z1 Extreme`, no NPU), white Xbox Ally (`Z2 A`, no NPU), or XDNA 1 (`1022:1502`, Ryzen 7040/8040).
+*Not supported:* non-AI `Z2 Extreme` devices without an NPU (e.g. retail Lenovo Legion Go 2), 2024 ROG Ally / Ally X (`Z1 Extreme`), white Xbox Ally (`Z2 A`), or XDNA 1 (`1022:1502`, Ryzen 7040/8040).
 
 ### Distros
 
 | Distro | Status | Notes |
 |---|---|---|
 | **CachyOS Handheld Edition** | Works out of the box | Kernel ≥6.14, `amdxdna`, `amdnpu` firmware, and IOMMU enabled by default. |
-| **Bazzite / Fedora** | Works out of the box | Check `ls /dev/accel/accel0`. Avoid broken `linux-firmware 20260221-1` (`ujust update`). If warned about low `memlock` (`8 MB`), set `memlock unlimited` in `/etc/security/limits.d/90-ally-fg-memlock.conf` and reboot. |
+| **Bazzite / Fedora** | Works out of the box | Check `ls /dev/accel/accel0`. Avoid broken `linux-firmware 20260221-1` (`ujust update`). If warned about low `memlock` (`8 MB`), set `LimitMEMLOCK=infinity` in `/etc/systemd/system/user@.service.d/90-ally-fg-memlock.conf` (or `memlock unlimited` in `/etc/security/limits.d/90-ally-fg-memlock.conf`) and reboot. |
 | **Official SteamOS 3.8 / 3.9+** | 1-line boot flag fix | SteamOS includes `amdxdna` + firmware, but Valve hardcodes `amd_iommu=off` in `/etc/default/grub-steamos`. Run the helper below and reboot. |
 | **Official SteamOS 3.7** | Update required | Kernel 6.11 lacks `amdxdna` — update to **SteamOS 3.8 / 3.9+** first. |
 
 <details>
 <summary><strong>Official SteamOS 3.8 / 3.9+ one-time NPU enable command</strong></summary>
 
-Run once in Desktop Mode Konsole (works with `steamos-readonly` left **enabled** — replaces `amd_iommu=off` with `iommu=pt`, unblacklists `amdxdna` if needed, raises `memlock`, and runs `update-grub`):
+Run once in Desktop Mode Konsole (replaces `amd_iommu=off` with `iommu=pt`, unblacklists `amdxdna` if needed, writes PAM + `systemd --user` `LimitMEMLOCK=infinity` and `accel` udev drop-ins, temporarily unlocks `steamos-readonly` only during `update-grub` and restores it on exit):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kdryja/xdna-omni/main/tools/enable-steamos-npu.sh | sudo bash
@@ -145,11 +145,11 @@ All five models are pure power-of-two signed `XINT8` ONNX graphs (0 CPU fallback
 
 | Model | File | Size | Accuracy (Pure `XINT8` Validation) |
 |---|---|---:|---|
-| **XDNA-Omni Quality (v3)** | `xdna_omni_v1_640x360_int8.onnx` | 969 KB | Games 720p SR `38.25 dB` (DISTS `0.0412`, shimmer `-5.8%`); REDS `34.60 dB` (DISTS `0.0508`); **720p TrueType HUD text `17.07 dB` (`+2.03 dB`, `-29.1%` edge err)**; 1080p VFI `30.04 dB` (VM `29.30 dB`) |
-| **XDNA-Omni Performance** | `xdna_omni_2x_480x272_int8.onnx` | 998 KB | Games 576p `36.65 dB` (DISTS `0.0729`); Games 540p `36.26 dB` (DISTS `0.0691`); 576p TrueType HUD text `+0.89 dB` / `-14.6%` edge err; VFI `30.01 dB` (VM `29.38 dB`) |
-| **XDNA-Omni 1440p** | `xdna_omni_1440p_640x360_int8.onnx` | 972 KB | Native 720p→1440p `36.10 dB` (`+0.28 dB`, DISTS `-18.3%`); 900p→1440p `38.68 dB` (`+0.22 dB`); 720p→1440p TrueType HUD text `14.80 dB` (`+0.62 dB`, `-10.8%` edge err); VFI `30.16 dB` (VM `29.42 dB`) |
-| **XDNA-TSR v3** | `xdna_tsr_15x_640x360_int8.onnx` | 308 KB | Standalone 720p→1080p perceptual `DISTS + VGG + Log-rFFT` SR (`-46%` DISTS vs Catmull-Rom) |
-| **XDNA-VFI v2** | `xdna_vfi_v1_int8.onnx` | 1.24 MB | Vimeo-90K 2× `35.08 dB` (`0.9633` SSIM); 1080p 7-frame 2×/3×/4× `31.31 dB` (`0.9079` SSIM); TrueType HUD `0.978` F1 (`35.86 dB`); held-viewmodel occlusion `+0.43 dB` edge PSNR |
+| **XDNA-Omni Quality (v3)** | `xdna_omni_v1_640x360_int8.onnx` | 969 KiB | Games 720p SR `38.25 dB` (DISTS `0.0412`, shimmer `-5.8%`); REDS `34.60 dB` (DISTS `0.0508`); **720p TrueType HUD text `17.07 dB` (`+2.03 dB`, `-29.1%` edge err)**; 1080p VFI `30.04 dB` (VM `29.30 dB`) |
+| **XDNA-Omni Performance** | `xdna_omni_2x_480x272_int8.onnx` | 998 KiB | Games 576p `36.65 dB` (DISTS `0.0729`); Games 540p `36.26 dB` (DISTS `0.0691`); 576p TrueType HUD text `+0.89 dB` / `-14.6%` edge err; VFI `30.01 dB` (VM `29.38 dB`) |
+| **XDNA-Omni 1440p** | `xdna_omni_1440p_640x360_int8.onnx` | 972 KiB | Native 720p→1440p `36.10 dB` (`+0.28 dB`, DISTS `-18.3%`); 900p→1440p `38.68 dB` (`+0.22 dB`); 720p→1440p TrueType HUD text `14.80 dB` (`+0.62 dB`, `-10.8%` edge err); VFI `30.16 dB` (VM `29.42 dB`) |
+| **XDNA-TSR v3** | `xdna_tsr_15x_640x360_int8.onnx` | 301 KiB | Standalone 720p→1080p perceptual `DISTS + VGG + Log-rFFT` SR (`-46%` DISTS vs Catmull-Rom) |
+| **XDNA-VFI v2** | `xdna_vfi_v1_int8.onnx` | 1.21 MiB | Vimeo-90K 2× `35.08 dB` (`0.9633` SSIM); 1080p 7-frame 2×/3×/4× `31.31 dB` (`0.9079` SSIM); TrueType HUD `0.978` F1 (`35.86 dB`); held-viewmodel occlusion `+0.43 dB` edge PSNR |
 
 Training and QAT export pipelines live in [`train/`](train/README.md), [`train_sr/`](train_sr/), and [`train_omni/`](train_omni/).
 
