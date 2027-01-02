@@ -67,6 +67,7 @@ RAI_DEB_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/ryzen-ai-runt
 XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
 SR_MODEL_FILES = ("xdna_tsr_15x_640x360_int8.onnx", "xdna_tsr_15x_640x384_int8.onnx", "xdna_tsr_15x_int8.onnx")
 OMNI_MODEL_FILE = "xdna_omni_v1_640x360_int8.onnx"
+OMNI_2X_MODEL_FILE = "xdna_omni_2x_480x272_int8.onnx"
 REQUIRED_LIBS = (
     "libonnxruntime.so.1.30.0",
     "libonnxruntime_providers_shared.so",
@@ -763,6 +764,9 @@ class Plugin:
         bundled_omni = os.path.join(PLUGIN_DIR, "models", OMNI_MODEL_FILE)
         if os.path.isfile(bundled_omni):
             _copy_if_newer(bundled_omni, os.path.join(MODELS_DIR, OMNI_MODEL_FILE), 0o644)
+        bundled_omni_2x = os.path.join(PLUGIN_DIR, "models", OMNI_2X_MODEL_FILE)
+        if os.path.isfile(bundled_omni_2x):
+            _copy_if_newer(bundled_omni_2x, os.path.join(MODELS_DIR, OMNI_2X_MODEL_FILE), 0o644)
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
@@ -796,8 +800,16 @@ class Plugin:
     def _has_omni_model(self):
         return os.path.isfile(os.path.join(MODELS_DIR, OMNI_MODEL_FILE))
 
+    def _has_omni_2x_model(self):
+        return os.path.isfile(os.path.join(MODELS_DIR, OMNI_2X_MODEL_FILE))
+
     def _has_npu_models(self):
-        return self._has_xdna_model() or self._has_omni_model() or self._has_sr_model()
+        return (
+            self._has_xdna_model()
+            or self._has_omni_model()
+            or self._has_omni_2x_model()
+            or self._has_sr_model()
+        )
 
     def _ensure_systemd_unit(self):
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
@@ -989,6 +1001,7 @@ class Plugin:
         has_xdna = self._has_xdna_model()
         has_sr = self._has_sr_model()
         has_omni = self._has_omni_model()
+        has_omni_2x = self._has_omni_2x_model()
         has_models = self._has_npu_models()
         raw_stats = self._read_stats()
         if running:
@@ -1022,6 +1035,7 @@ class Plugin:
                 "has_xdna_model": has_xdna,
                 "has_sr_model": has_sr,
                 "has_omni_model": has_omni,
+                "has_omni_2x_model": has_omni_2x,
                 "installing": self._install_state["installing"],
                 "install_step": self._install_state["step"],
                 "install_error": self._install_state["error"],
@@ -1142,6 +1156,8 @@ class Plugin:
                 model_arg = "xdna"
             elif self._has_omni_model():
                 model_arg = "omni"
+            elif self._has_omni_2x_model():
+                model_arg = "omni2x"
             else:
                 model_arg = "sr"
             was_running, _ = await asyncio.to_thread(self._daemon_running, True)

@@ -79,6 +79,26 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateInstance(
     return VK_SUCCESS;
 }
 
+struct MockVkXcbSurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    void*           connection;
+    uint32_t        window;
+};
+typedef VkResult (VKAPI_PTR *PFN_mock_vkCreateXcbSurfaceKHR)(
+    VkInstance, const MockVkXcbSurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+
+uint64_t g_next_surf_handle = 50;
+int g_create_xcb_surf_calls = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateXcbSurfaceKHR(
+        VkInstance, const MockVkXcbSurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR* pSurface) {
+    g_create_xcb_surf_calls++;
+    *pSurface = reinterpret_cast<VkSurfaceKHR>(g_next_surf_handle++);
+    return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL mock_vkDestroyInstance(VkInstance, const VkAllocationCallbacks*) {
     g_destroy_instance_calls++;
 }
@@ -243,7 +263,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueueWaitIdle(VkQueue) {
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
+static std::vector<VkFence> g_signaled_fences;
+
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkQueueSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence fence) {
+    if (fence != VK_NULL_HANDLE) {
+        g_signaled_fences.push_back(fence);
+    }
     return VK_SUCCESS;
 }
 
@@ -335,8 +360,21 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateFence(VkDevice, const VkFenceCreateI
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL mock_vkDestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkGetFenceStatus(VkDevice, VkFence fence) {
+    for (VkFence f : g_signaled_fences) {
+        if (f == fence) return VK_SUCCESS;
+    }
+    return VK_NOT_READY;
+}
 VKAPI_ATTR VkResult VKAPI_CALL mock_vkWaitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) { return VK_SUCCESS; }
-VKAPI_ATTR VkResult VKAPI_CALL mock_vkResetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mock_vkResetFences(VkDevice, uint32_t n, const VkFence* pFences) {
+    for (uint32_t i = 0; i < n; ++i) {
+        g_signaled_fences.erase(
+            std::remove(g_signaled_fences.begin(), g_signaled_fences.end(), pFences[i]),
+            g_signaled_fences.end());
+    }
+    return VK_SUCCESS;
+}
 
 // Strict downstream GIPA simulating lsfg-vk 2.x & openfg:
 // MUST return nullptr for non-global commands when instance == VK_NULL_HANDLE!
@@ -359,6 +397,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL strict_next_gipa(VkInstance instance, c
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetPhysicalDeviceQueueFamilyProperties);
     if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    if (std::strcmp(name, "vkCreateXcbSurfaceKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateXcbSurfaceKHR);
     if (std::strcmp(name, "vkDestroySurfaceKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroySurfaceKHR);
     if (std::strcmp(name, "vkCreateSwapchainKHR") == 0)
@@ -486,6 +526,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL strict_next_gdpa(VkDevice device, const
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkCreateFence);
     if (std::strcmp(name, "vkDestroyFence") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkDestroyFence);
+    if (std::strcmp(name, "vkGetFenceStatus") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(mock_vkGetFenceStatus);
     if (std::strcmp(name, "vkWaitForFences") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(mock_vkWaitForFences);
     if (std::strcmp(name, "vkResetFences") == 0)
@@ -889,9 +931,20 @@ int main(int argc, char** argv) {
         assert(gs_res == VK_SUBOPTIMAL_KHR);
         pi_gs.pNext = nullptr;
 
-        // Genuine X11 resize (currentExtent changed to 1920x1080 != lr_extent 1280x720): MUST pass OUT_OF_DATE through!
+        // Genuine X11 resize (currentExtent changed to 1920x1080 != lr_extent 1280x720):
+        // MUST pass OUT_OF_DATE through AND signal any unsignaled VK_EXT_swapchain_maintenance1
+        // present fence so vkd3d-proton's vkWaitForFences(UINT64_MAX) never deadlocks!
         g_mock_current_extent = {1920, 1080};
+        VkFence ood_fence = reinterpret_cast<VkFence>(10001);
+        VkSwapchainPresentFenceInfoEXT ood_pf{};
+        ood_pf.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
+        ood_pf.swapchainCount = 1;
+        ood_pf.pFences = &ood_fence;
+        pi_gs.pNext = &ood_pf;
+        g_signaled_fences.clear();
         assert(fnPresent(q_gfx, &pi_gs) == VK_ERROR_OUT_OF_DATE_KHR);
+        assert(mock_vkGetFenceStatus(dev_sc, ood_fence) == VK_SUCCESS);
+        pi_gs.pNext = nullptr;
 
         // Wayland dynamic extent (0xFFFFFFFF, 0xFFFFFFFF): MUST NOT mask OUT_OF_DATE!
         g_mock_current_extent = {0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -907,6 +960,95 @@ int main(int argc, char** argv) {
         g_mock_present_result = VK_SUCCESS;
         g_mock_current_extent = {1280, 720};
         fnDestroySC(dev_sc, sc_gs, nullptr);
+    }
+
+    // 12d. Virtual SR 540p/576p->1080p (XDNA-Omni Performance) swapchain + Gamescope WSI + clean teardown:
+    for (VkExtent2D test_lr : std::vector<VkExtent2D>{{960, 540}, {1024, 576}, {1600, 900}}) {
+        write_cfg(cfg_path, false, true);
+        g_created_images = g_destroyed_images = g_created_views = g_destroyed_views = g_alloc_mem = g_free_mem = 0;
+        VkSwapchainCreateInfoKHR sc_540_ci = sc_sr_ci;
+        sc_540_ci.surface = reinterpret_cast<VkSurfaceKHR>(1);
+        sc_540_ci.imageExtent = test_lr;
+        VkSwapchainKHR sc_540 = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_540_ci, nullptr, &sc_540) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+        assert(g_created_images == 3 && g_created_views == 3 && g_alloc_mem == 3);
+
+        uint32_t idx540 = 0;
+        VkResult res540 = VK_SUCCESS;
+        VkPresentInfoKHR pi_540{};
+        pi_540.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi_540.swapchainCount = 1;
+        pi_540.pSwapchains = &sc_540;
+        pi_540.pImageIndices = &idx540;
+        pi_540.pResults = &res540;
+
+        // Synthetic Gamescope OUT_OF_DATE when currentExtent == lr_extent: MUST suppress to VK_SUCCESS!
+        g_mock_current_extent = test_lr;
+        g_mock_present_result = VK_ERROR_OUT_OF_DATE_KHR;
+        assert(fnPresent(q_gfx, &pi_540) == VK_SUCCESS);
+        assert(res540 == VK_SUCCESS);
+
+        // Genuine resize to 1280x720 != test_lr: MUST pass OUT_OF_DATE through!
+        g_mock_current_extent = {1280, 720};
+        assert(fnPresent(q_gfx, &pi_540) == VK_ERROR_OUT_OF_DATE_KHR);
+
+        g_mock_present_result = VK_SUCCESS;
+        g_mock_current_extent = {1280, 720};
+        fnDestroySC(dev_sc, sc_540, nullptr);
+        // Every SR image/view/allocation created must be cleanly released on destroy!
+        assert(g_created_images == g_destroyed_images);
+        assert(g_created_views == g_destroyed_views);
+        assert(g_alloc_mem == g_free_mem);
+    }
+
+    // 12e. Gamescope X11 non-bypass (flip:false) escape & cooldown regression test:
+    //      Under Gamescope, Mesa X11 fallback returns VK_SUBOPTIMAL_KHR from AcquireNextImageKHR
+    //      when 1920x1080 > 1280x720 X11 window. Layer MUST NOT suppress it (allowing immediate
+    //      recreate back to flip:true), and after 3 consecutive bursts within 2s MUST enter a
+    //      2s cooldown creating uncropped native 1280x720 instead of thrashing.
+    {
+        auto fnCreateXcb = reinterpret_cast<PFN_mock_vkCreateXcbSurfaceKHR>(gipa(inst, "vkCreateXcbSurfaceKHR"));
+        auto fnDestroySurf = reinterpret_cast<PFN_vkDestroySurfaceKHR>(gipa(inst, "vkDestroySurfaceKHR"));
+        assert(fnCreateXcb != nullptr && fnDestroySurf != nullptr);
+
+        setenv("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0", 1);
+        unsetenv("ENABLE_GAMESCOPE_WSI");
+        write_cfg(cfg_path, false, true);
+
+        MockVkXcbSurfaceCreateInfoKHR xcb_ci{};
+        xcb_ci.window = 0x2200060u;
+        VkSurfaceKHR xcb_surf = VK_NULL_HANDLE;
+        assert(fnCreateXcb(inst, &xcb_ci, nullptr, &xcb_surf) == VK_SUCCESS);
+        assert(xcb_surf != VK_NULL_HANDLE && g_create_xcb_surf_calls == 1);
+
+        VkSwapchainCreateInfoKHR sc_nb_ci = sc_sr_ci;
+        sc_nb_ci.surface = xcb_surf;
+        sc_nb_ci.imageExtent = {1280, 720};
+        g_mock_current_extent = {1280, 720};
+
+        // 3 consecutive flip:false AcquireNextImage SUBOPTIMAL bursts:
+        // MUST pass SUBOPTIMAL through (never suppressed!) and also mark present non-bypass recreate.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            VkSwapchainKHR sc_nb = VK_NULL_HANDLE;
+            assert(fnCreateSC(dev_sc, &sc_nb_ci, nullptr, &sc_nb) == VK_SUCCESS);
+            assert(g_last_sc_ci.imageExtent.width == 1920 && g_last_sc_ci.imageExtent.height == 1080);
+            g_mock_acquire_result = VK_SUBOPTIMAL_KHR;
+            uint32_t nb_idx = 0;
+            assert(fnAcquire(dev_sc, sc_nb, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &nb_idx) == VK_SUBOPTIMAL_KHR);
+            g_mock_acquire_result = VK_SUCCESS;
+            fnDestroySC(dev_sc, sc_nb, nullptr);
+        }
+
+        // 4th create inside 2s cooldown: MUST defer Virtual SR and keep native uncropped 1280x720!
+        VkSwapchainKHR sc_cd = VK_NULL_HANDLE;
+        assert(fnCreateSC(dev_sc, &sc_nb_ci, nullptr, &sc_cd) == VK_SUCCESS);
+        assert(g_last_sc_ci.imageExtent.width == 1280 && g_last_sc_ci.imageExtent.height == 720);
+        fnDestroySC(dev_sc, sc_cd, nullptr);
+
+        // Destroying surface clears non-bypass cooldown & x11 surface map cleanly
+        fnDestroySurf(inst, xcb_surf, nullptr);
+        unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
     }
 
     // 13. Config parser hardening: NaN/inf sharpness, locale-independent ASCII float parsing,
@@ -963,6 +1105,6 @@ int main(int argc, char** argv) {
 
     dlclose(dl);
     unlink(cfg_path.c_str());
-    std::printf("PASS: all 17 Vulkan layer spec, WSI, Gamescope-SR, per-surface SR, locale-config & coexistence tests succeeded!\n");
+    std::printf("PASS: all 20 Vulkan layer spec, WSI, Gamescope-SR (720p+540p+non-bypass), present-fence OUT_OF_DATE, per-surface SR, locale-config & coexistence tests succeeded!\n");
     return 0;
 }

@@ -486,6 +486,40 @@ class TestDistroPortability(unittest.TestCase):
                 st_ok2 = plugin._build_state(None)
                 self.assertEqual(st_ok2["runtime"]["npu_hint"], "")
 
+    def test_omni_2x_model_sync_and_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = os.path.join(td, "plugin")
+            mdir = os.path.join(td, "share_models")
+            os.makedirs(os.path.join(pdir, "models"), exist_ok=True)
+            os.makedirs(os.path.join(pdir, "bin"), exist_ok=True)
+            os.makedirs(mdir, exist_ok=True)
+            src_2x = os.path.join(pdir, "models", plugin_main.OMNI_2X_MODEL_FILE)
+            with open(src_2x, "wb") as f:
+                f.write(b"fake-omni-2x-onnx")
+
+            plugin = plugin_main.Plugin()
+            ok_npu = {"has_dev": True, "dev": "/dev/accel/accel0", "status": "ok", "hint": ""}
+            with (
+                mock.patch.object(plugin_main, "PLUGIN_DIR", pdir),
+                mock.patch.object(plugin_main, "BIN_DIR", os.path.join(pdir, "bin")),
+                mock.patch.object(plugin_main, "MODELS_DIR", mdir),
+                mock.patch.object(plugin_main, "CONFIG_DIR", os.path.join(td, "cfg")),
+                mock.patch.object(plugin_main, "CONFIG_PATH", os.path.join(td, "cfg", "config.ini")),
+                mock.patch.object(plugin_main, "RUNTIME_LIB_DIR", os.path.join(td, "rt_lib")),
+                mock.patch.object(plugin_main, "_detect_npu", return_value=ok_npu),
+                mock.patch.object(plugin, "_daemon_running", return_value=(False, 0)),
+                mock.patch.object(plugin, "_has_runtime", return_value=True),
+                mock.patch.object(plugin, "_read_stats", return_value={}),
+                mock.patch.object(plugin, "_read_layer_stats", return_value={}),
+            ):
+                self.assertFalse(plugin._has_omni_2x_model())
+                plugin._sync_bundled_assets()
+                self.assertTrue(plugin._has_omni_2x_model())
+                self.assertTrue(plugin._has_npu_models())
+                st = plugin._build_state(None)
+                self.assertTrue(st["runtime"]["has_omni_2x_model"])
+                self.assertTrue(st["runtime"]["ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,9 +11,10 @@ static constexpr uint32_t IPC_MAGIC   = 0x41464732u; // "AFG2"
 static constexpr uint32_t IPC_VERSION = 4u;
 
 // Model IDs (matches ModelCfg in config.hpp)
-static constexpr uint32_t MODEL_XDNA_VFI  = 0u;
-static constexpr uint32_t MODEL_XDNA_TSR  = 2u;
-static constexpr uint32_t MODEL_XDNA_OMNI = 3u; // Fused single-pass 720p->1080p SR + 320x180 16-ch VFI flow!
+static constexpr uint32_t MODEL_XDNA_VFI     = 0u;
+static constexpr uint32_t MODEL_XDNA_TSR     = 2u;
+static constexpr uint32_t MODEL_XDNA_OMNI    = 3u; // Fused single-pass 720p->1080p SR + 320x180 16-ch VFI!
+static constexpr uint32_t MODEL_XDNA_OMNI_2X = 4u; // Fused single-pass 540p->1080p SR + 240x135 16-ch VFI!
 
 // XDNA-VFI v1 geometry (native 16:9, 4 RGBA16F output planes)
 static constexpr uint32_t XV_ENC_W   = 512u;
@@ -23,11 +24,18 @@ static constexpr uint32_t XV_OUT_H   = 144u;
 static constexpr uint32_t XV_OUT_HW  = XV_OUT_W * XV_OUT_H; // 36,864
 static constexpr uint32_t XV_PLANES  = 4u;                  // flowA, flowB, c_logits, aux(acc_x,acc_y,ui_prob,conf)
 
-// XDNA-Omni v1 flow head geometry (native 16:9 320x180, 1.25x sharper than XDNA-VFI v1!)
+// XDNA-Omni v1/v2 flow head geometry (native 16:9 320x180, 1.25x sharper than XDNA-VFI v1!)
 static constexpr uint32_t OMNI_OUT_W   = 320u;
 static constexpr uint32_t OMNI_OUT_H   = 180u;
 static constexpr uint32_t OMNI_OUT_HW  = OMNI_OUT_W * OMNI_OUT_H; // 57,600
 static constexpr uint32_t OMNI_PLANES  = 4u;                      // flowA, flowB, c_logits, aux(acc_x,acc_y,ui_prob,conf)
+
+// XDNA-Omni-2x flow head geometry (native 16:9 240x135 cropped from 240x136 padded NPU output)
+static constexpr uint32_t OMNI2X_OUT_W   = 240u;
+static constexpr uint32_t OMNI2X_OUT_H   = 135u;
+static constexpr uint32_t OMNI2X_PAD_H   = 136u;
+static constexpr uint32_t OMNI2X_OUT_HW  = OMNI2X_OUT_W * OMNI2X_OUT_H; // 32,400
+static constexpr uint32_t OMNI2X_PLANES  = 4u;                          // flowA, flowB, c_logits, aux
 
 // Max buffer sizes shared across all flow models
 static constexpr uint32_t MAX_ENC_W         = XV_ENC_W;
@@ -36,7 +44,7 @@ static constexpr uint32_t MAX_IN_BYTES      = MAX_ENC_W * MAX_ENC_H * 4u;       
 static constexpr uint32_t MAX_OUT_F16_COUNT = OMNI_PLANES * OMNI_OUT_HW * 4u;          // 921,600 u16 = 1,843,200 bytes
 static constexpr uint32_t SHM_SLOTS         = 2u;
 
-// XDNA-TSR-1.5x Super-Resolution geometry (1280x720 -> 1920x1080 exact 1.5x, S2D(2) 640x360)
+// XDNA-TSR-1.5x / XDNA-Omni Super-Resolution geometry (1280x720 -> 1920x1080 exact 1.5x, S2D(2) 640x360)
 static constexpr uint32_t SR_IN_W           = 1280u;
 static constexpr uint32_t SR_IN_H           = 720u;
 static constexpr uint32_t SR_IN_BYTES       = SR_IN_W * SR_IN_H * 4u;                  // 3,686,400 bytes (RGBA8/BGRA8)
@@ -46,15 +54,31 @@ static constexpr uint32_t SR_RES_CH         = 27u;                              
 static constexpr uint32_t SR_STATE_CH       = 8u;
 static constexpr uint32_t SR_OUT_BYTES      = SR_RES_CH * SR_GRID_H * SR_GRID_W;       // 6,220,800 int8 bytes (NCHW)
 
+// XDNA-Omni-2x Super-Resolution geometry (960x540 -> 1920x1080 exact 2.0x, S2D(2) 480x270 padded to 480x272)
+static constexpr uint32_t SR2X_IN_W         = 960u;
+static constexpr uint32_t SR2X_IN_H         = 540u;
+static constexpr uint32_t SR2X_IN_BYTES     = SR2X_IN_W * SR2X_IN_H * 4u;              // 2,073,600 bytes (fits in SR_IN_BYTES)
+static constexpr uint32_t SR2X_GRID_W       = 480u;
+static constexpr uint32_t SR2X_GRID_H       = 270u;
+static constexpr uint32_t SR2X_PAD_H        = 272u;                                    // 16-aligned NPU height (2 bottom pad rows)
+static constexpr uint32_t SR2X_RES_CH       = 48u;                                     // 4x4 HR sub-pixels x 3 RGB
+static constexpr uint32_t SR2X_OUT_BYTES    = SR2X_RES_CH * SR2X_GRID_H * SR2X_GRID_W; // 6,220,800 int8 bytes (exact SR_OUT_BYTES!)
+
+static_assert(SR2X_IN_BYTES <= SR_IN_BYTES, "SR2X_IN_BYTES must fit inside SrShmSlot::in_pixels");
+static_assert(SR2X_OUT_BYTES == SR_OUT_BYTES, "SR2X_OUT_BYTES must match SrShmSlot::out_res_i8");
+static_assert(OMNI2X_PLANES * OMNI2X_OUT_HW * 4u <= MAX_OUT_F16_COUNT, "OMNI2X flow must fit inside ShmSlot::out_pack_f16");
+
 // ShmRegion::has_sr_model capability bitmask (set by daemon on handshake)
-static constexpr uint32_t CAP_SR_TSR       = 1u << 0; // standalone XDNA-TSR-1.5x available
-static constexpr uint32_t CAP_SR_OMNI      = 1u << 1; // fused single-pass XDNA-Omni v1 available
+static constexpr uint32_t CAP_SR_TSR       = 1u << 0; // standalone XDNA-TSR-1.5x available (720p->1080p)
+static constexpr uint32_t CAP_SR_OMNI      = 1u << 1; // fused single-pass XDNA-Omni v2 available (720p->1080p)
+static constexpr uint32_t CAP_SR_OMNI_2X   = 1u << 2; // fused single-pass XDNA-Omni-2x available (540p->1080p)
 
 // ShmRegion::loaded_models bitmask (updated atomically by daemon on load/unload)
 static constexpr uint32_t LOADED_VFI                   = 1u << 0;
 static constexpr uint32_t LOADED_TSR                   = 1u << 1;
 static constexpr uint32_t LOADED_OMNI                  = 1u << 2;
 static constexpr uint32_t LOADED_NO_CONCURRENT_SR_VFI  = 1u << 3;
+static constexpr uint32_t LOADED_OMNI_2X               = 1u << 4;
 
 // ShmSlot::flags bits
 static constexpr uint32_t FLAG_INPUT_BGRA  = 1u << 0;
@@ -67,6 +91,7 @@ static constexpr uint32_t OP_PING          = 3u;
 static constexpr uint32_t OP_SR_PROCESS    = 4u;
 static constexpr uint32_t OP_SR_RESET      = 5u;
 static constexpr uint32_t OP_SR_FG_PROCESS = 6u; // Combined async SR + FG in 1 NPU round-trip!
+static constexpr uint32_t OP_SET_VIRTUAL_SR = 7u; // Sync Virtual SR LR/HR geometry for Gamescope XWayland touch alignment
 
 struct ShmSlot {
     // Request (written by Vulkan layer before OP_PROCESS)

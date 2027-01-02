@@ -19,7 +19,7 @@ layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D outImg;
 layout(set = 0, binding = 1, rgba8) writeonly uniform image2D outImg;
 #endif
 
-// Stage 2: Packed NCHW [27, sr_h, sr_w] signed int8 XDNA-TSR-1.5x companded residuals (scale = 1/128)
+// Stage 2: Packed NCHW [27, 360, 640] (1.5x) or [48, 270, 480] (2.0x) signed int8 NPU residuals (scale = 1/128)
 layout(std430, set = 0, binding = 2) readonly buffer NpuResBuf {
     uint data[];
 } npuRes;
@@ -28,7 +28,7 @@ layout(push_constant) uniform Push {
     vec2  uLrRes;
     vec2  uHrRes;
     float uSharpness; // 0.0 .. 1.0 (RCAS strength)
-    uint  uFlags;     // bit0=split_screen, bit1=hdr_unclamped, bit2=has_npu_res, bit3=is_srgb_linear
+    uint  uFlags;     // bit0=split_screen, bit1=hdr_unclamped, bit2=has_npu_res, bit3=is_srgb_linear, bit4=is_npu_2x
 } pc;
 
 float luma(vec3 c) {
@@ -75,14 +75,35 @@ vec3 decode_npu_residual_3x3(ivec2 px, uint sr_w, uint sr_h) {
     return sign(q) * (0.08 * aq + 0.42 * aq * aq);
 }
 
+// Bit-exact match to unpack_4x4_residual() + decode_sr_residual() in train_omni/model_omni_2x.py:
+//   NCHW [48, 270, 480] -> 4x4 HR sub-pixels per S2D(2) cell (960x540 -> 1920x1080 exact 2.0x).
+vec3 decode_npu_residual_4x4(ivec2 px, uint sr_w, uint sr_h) {
+    uint bx = min(uint(px.x >> 2), sr_w - 1u);
+    uint by = min(uint(px.y >> 2), sr_h - 1u);
+    uint sub = uint(((px.y & 3) << 2) | (px.x & 3)); // 0..15
+    uint stride_ch = sr_w * sr_h;
+    uint pix_off = by * sr_w + bx;
+    uint c0 = sub * 3u;
+
+    vec3 q = vec3(
+        read_i8_norm((c0 + 0u) * stride_ch + pix_off),
+        read_i8_norm((c0 + 1u) * stride_ch + pix_off),
+        read_i8_norm((c0 + 2u) * stride_ch + pix_off)
+    );
+    vec3 aq = abs(q);
+    return sign(q) * (0.08 * aq + 0.42 * aq * aq);
+}
+
 vec3 safe_rgb(vec3 c) {
     vec3 clamped = clamp(c, vec3(0.0), vec3(65504.0));
     return mix(clamped, vec3(0.0), isnan(c));
 }
 
 // Fast 5-tap hardware-bilinear Catmull-Rom bicubic (Filmic/Jimenez) with soft anti-ringing clamp.
+// Also outputs the local 5-tap LR min/max envelope so Stage 2 NPU residuals cannot introduce
+// white/dark ringing halos outside flat high-contrast boundaries (especially visible in HDR10 PQ).
 // Bit-exact match to catmull_rom_5tap_torch() in train_sr/model_sr.py.
-vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr) {
+vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr, out vec3 out_mn, out vec3 out_mx) {
     vec2 pos = uv * lr_res;
     vec2 center_pos = floor(pos - vec2(0.5)) + vec2(0.5);
     vec2 f  = pos - center_pos;
@@ -116,10 +137,10 @@ vec3 sample_catmull_rom_5tap(vec2 uv, vec2 lr_res, vec2 inv_lr) {
     vec3 col = (c_top * k_top + c_lft * k_lft + c_mid * k_mid + c_rgt * k_rgt + c_bot * k_bot)
              / max(k_top + k_lft + k_mid + k_rgt + k_bot, 1e-5);
 
-    vec3 mn = min(c_mid, min(min(c_top, c_bot), min(c_lft, c_rgt)));
-    vec3 mx = max(c_mid, max(max(c_top, c_bot), max(c_lft, c_rgt)));
-    vec3 margin = (mx - mn) * 0.08;
-    return clamp(col, max(mn - margin, vec3(0.0)), mx + margin);
+    out_mn = min(c_mid, min(min(c_top, c_bot), min(c_lft, c_rgt)));
+    out_mx = max(c_mid, max(max(c_top, c_bot), max(c_lft, c_rgt)));
+    vec3 margin = (out_mx - out_mn) * 0.08;
+    return clamp(col, max(out_mn - margin, vec3(0.0)), out_mx + margin);
 }
 
 // Hue-preserving contrast-adaptive sharpening (RCAS-style) at HR pixel spacing.
@@ -175,12 +196,15 @@ void main() {
     bool hdr_unclamped  = (pc.uFlags & 2u) != 0u;
     bool has_npu_res    = (pc.uFlags & 4u) != 0u;
     bool is_srgb_linear = (pc.uFlags & 8u) != 0u;
+    bool is_npu_2x      = (pc.uFlags & 16u) != 0u;
 
     vec3 out_col;
+    vec3 lr_mn = vec3(0.0);
+    vec3 lr_mx = vec3(1.0);
     if (split_on && uv.x > 0.5) {
         if (has_npu_res) {
-            // Split-Screen Compare with NPU SR active: Left = XDNA-TSR 1.5x (NPU), Right = Stage 1 Catmull-Rom + RCAS
-            out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr);
+            // Split-Screen Compare with NPU SR active: Left = NPU SR, Right = Stage 1 Catmull-Rom + RCAS
+            out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, lr_mn, lr_mx);
             if (pc.uSharpness > 0.005) {
                 out_col = apply_rcas(out_col, uv, inv_hr, pc.uSharpness, hdr_unclamped);
             }
@@ -190,25 +214,43 @@ void main() {
             out_col = safe_rgb(textureLod(lrTex, uv, 0.0).rgb);
         }
     } else {
-        out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr);
+        out_col = sample_catmull_rom_5tap(uv, pc.uLrRes, inv_lr, lr_mn, lr_mx);
         if (has_npu_res) {
-            // Apply NPU companded residual in perceptual sRGB space (exact match to training!)
-            uint sr_w = max(uint(pc.uLrRes.x) >> 1u, 1u);
-            uint sr_h = max(uint(pc.uLrRes.y) >> 1u, 1u);
-            vec3 delta = decode_npu_residual_3x3(px, sr_w, sr_h);
+            // Apply NPU companded residual in perceptual sRGB space (exact match to training!).
+            // Fixed NPU residual grids: 480x270 (4x4 -> 1080p) for Performance, 640x360 (3x3 -> 1080p) for Quality.
+            // For intermediate 16:9 game resolutions (e.g. 1024x576 on 540p model, 1600x900 on 720p model),
+            // scale the residual by the remaining frequency gap so native LR detail is never oversharpened.
+            float model_h = is_npu_2x ? 540.0 : 720.0;
+            float res_scale = clamp((pc.uHrRes.y - pc.uLrRes.y) / max(pc.uHrRes.y - model_h, 1.0), 0.35, 1.0);
+            vec3 delta = (is_npu_2x
+                ? decode_npu_residual_4x4(px, 480u, 270u)
+                : decode_npu_residual_3x3(px, 640u, 360u)) * res_scale;
+            // Contrast-proportional local LR anti-ringing envelope: zero overshoot on flat areas
+            // (eliminates HDR10 PQ white ringing/shimmer outside logos) while keeping full edge
+            // and thin-text sharpening headroom where local LR contrast exists.
             if (is_srgb_linear) {
+                vec3 mn_srgb = lin_to_srgb(clamp(lr_mn, vec3(0.0), vec3(1.0)));
+                vec3 mx_srgb = lin_to_srgb(clamp(lr_mx, vec3(0.0), vec3(1.0)));
+                vec3 m_srgb  = (mx_srgb - mn_srgb) * 0.10;
                 if (hdr_unclamped) {
                     // Preserve scRGB HDR headroom > 1.0 while applying trained perceptual residual in [0, 1]
                     vec3 sdr_base = clamp(out_col, vec3(0.0), vec3(1.0));
                     vec3 hdr_excess = max(out_col - sdr_base, vec3(0.0));
-                    vec3 srgb_col = clamp(lin_to_srgb(sdr_base) + delta, vec3(0.0), vec3(1.0));
+                    vec3 srgb_col = clamp(lin_to_srgb(sdr_base) + delta,
+                                          max(mn_srgb - m_srgb, vec3(0.0)),
+                                          min(mx_srgb + m_srgb, vec3(1.0)));
                     out_col = srgb_to_lin(srgb_col) + hdr_excess;
                 } else {
-                    vec3 srgb_col = clamp(lin_to_srgb(out_col) + delta, vec3(0.0), vec3(1.0));
+                    vec3 srgb_col = clamp(lin_to_srgb(out_col) + delta,
+                                          max(mn_srgb - m_srgb, vec3(0.0)),
+                                          min(mx_srgb + m_srgb, vec3(1.0)));
                     out_col = srgb_to_lin(srgb_col);
                 }
             } else {
-                out_col = hdr_unclamped ? clamp(out_col + delta, vec3(0.0), vec3(65504.0)) : clamp(out_col + delta, vec3(0.0), vec3(1.0));
+                vec3 m_lr = (lr_mx - lr_mn) * 0.10;
+                vec3 lo_lr = max(lr_mn - m_lr, vec3(0.0));
+                vec3 hi_lr = hdr_unclamped ? min(lr_mx + m_lr, vec3(65504.0)) : min(lr_mx + m_lr, vec3(1.0));
+                out_col = clamp(out_col + delta, lo_lr, hi_lr);
             }
             // Note: Do NOT run lrTex-sampled RCAS on top of NPU SR — XDNA-TSR already reconstructs
             // crisp 1080p edges, and diffing sharp NPU pixels against blurry 720p lrTex adds ringing halos!

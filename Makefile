@@ -28,7 +28,7 @@ layer: $(LAYER_SO) $(LAYER_JSON)
 
 $(LAYER_SO): layer/ally_fg_vk.cpp layer/ally_fg_vk.map $(SPV_HDR) $(SR_SPV_HDR) common/config.hpp common/ipc.hpp
 	@mkdir -p $(dir $@)
-	$(CXX) -O2 -std=c++17 -shared -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
+	$(CXX) -O2 -std=c++17 -pthread -shared -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
 		-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL \
 		-Wl,--version-script=layer/ally_fg_vk.map \
 		-Ithird_party/include \

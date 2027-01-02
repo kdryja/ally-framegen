@@ -1,6 +1,7 @@
 // ally-fg-npud — Host AMD XDNA 2 NPU daemon for XDNA Omni on Linux
 // Supports:
 //   - XDNA-Omni v2:   single-pass fused 720p->1080p temporal SR + 320x180 16-ch VFI (~8.6-9.2 ms)
+//   - XDNA-Omni-2x:   single-pass fused 540p->1080p temporal SR + 240x135 16-ch VFI (~6.8 ms)
 //   - XDNA-TSR-1.5x:  standalone 720p->1080p temporal neural SR (~7.4-8.0 ms)
 //   - XDNA-VFI v1:    standalone 512x288->256x144 native-16:9 VFI (~5.8 ms)
 // Clean-room C++17 implementation (MIT License)
@@ -20,12 +21,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <setjmp.h>
 #include <string>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -52,6 +55,227 @@ inline bool file_exists(const std::string& p) {
     struct stat st{};
     return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
+
+// =========================================================================
+// Gamescope XWayland Touch Alignment Guard (runtime dlopen libX11 + libXi)
+//
+// When Virtual SR presents an HR swapchain (e.g. 1920x1080) onto a lower-res
+// Gamescope XWayland game surface (e.g. 1024x576 or 1280x720 on :1), Gamescope
+// derives focusedWindowScale from the committed HR buffer (1.0x) and forwards
+// wl_touch coordinates in HR space to XWayland's LR screen. Setting XInput2's
+// "Coordinate Transformation Matrix" on xwayland-touch* (on GAMESCOPE_XWAYLAND_SERVER_ID >= 1
+// ONLY — never :0 Steam UI or regular X11 desktops) scales touch 1:1 back to LR
+// before Xorg clips it, and unconditionally restores identity on stop or game crash!
+// =========================================================================
+class GamescopeTouchScaleGuard {
+public:
+    ~GamescopeTouchScaleGuard() { restore_all(); }
+
+    void apply(uint64_t conn_id, uint32_t display_num,
+               uint32_t lr_w, uint32_t lr_h, uint32_t hr_w, uint32_t hr_h) {
+        if (display_num == 0 || display_num > 64 || lr_w == 0 || lr_h == 0 || hr_w <= lr_w || hr_h <= lr_h) {
+            restore_if_owner(conn_id);
+            return;
+        }
+        const float sx = std::clamp(static_cast<float>(lr_w) / static_cast<float>(hr_w), 0.2f, 1.0f);
+        const float sy = std::clamp(static_cast<float>(lr_h) / static_cast<float>(hr_h), 0.2f, 1.0f);
+        if (scaled_ && active_display_ == display_num
+            && std::fabs(cur_sx_ - sx) < 1e-4f && std::fabs(cur_sy_ - sy) < 1e-4f) {
+            owner_conn_id_ = conn_id;
+            return;
+        }
+        if (scaled_ && active_display_ != display_num) {
+            restore_all();
+        }
+        if (set_display_touch_ctm(display_num, sx, sy)) {
+            scaled_ = true;
+            owner_conn_id_ = conn_id;
+            active_display_ = display_num;
+            cur_sx_ = sx;
+            cur_sy_ = sy;
+            std::fprintf(stderr, "[ally-fg-npud] Aligned Gamescope touch on :%u for Virtual SR %ux%u -> %ux%u (CTM %.4f x %.4f)\n",
+                         display_num, lr_w, lr_h, hr_w, hr_h, sx, sy);
+            std::fflush(stderr);
+        }
+    }
+
+    void restore_if_owner(uint64_t conn_id) {
+        if (!scaled_ || (conn_id != 0 && conn_id != owner_conn_id_)) return;
+        restore_all();
+    }
+
+    void restore_all() {
+        if (!scaled_) return;
+        const uint32_t dnum = active_display_;
+        scaled_ = false;
+        owner_conn_id_ = 0;
+        active_display_ = 0;
+        cur_sx_ = 1.0f;
+        cur_sy_ = 1.0f;
+        if (dnum >= 1 && set_display_touch_ctm(dnum, 1.0f, 1.0f)) {
+            std::fprintf(stderr, "[ally-fg-npud] Restored Gamescope touch CTM on :%u to 1.0\n", dnum);
+            std::fflush(stderr);
+        }
+    }
+
+private:
+    struct XIDeviceInfoMin {
+        int         deviceid;
+        char*       name;
+        int         use;
+        int         attachment;
+        int         enabled;
+        int         num_classes;
+        void*       classes;
+    };
+
+    using FnXOpenDisplay = void* (*)(const char*);
+    using FnXCloseDisplay = int (*)(void*);
+    using FnXDefaultRootWindow = unsigned long (*)(void*);
+    using FnXInternAtom = unsigned long (*)(void*, const char*, int);
+    using FnXGetWindowProperty = int (*)(void*, unsigned long, unsigned long, long, long, int,
+                                         unsigned long, unsigned long*, int*, unsigned long*,
+                                         unsigned long*, unsigned char**);
+    using FnXFree = int (*)(void*);
+    using FnXSync = int (*)(void*, int);
+    using FnXErrorHandler = int (*)(void*, void*);
+    using FnXSetErrorHandler = FnXErrorHandler (*)(FnXErrorHandler);
+    using FnXIOErrorHandler = int (*)(void*);
+    using FnXSetIOErrorHandler = FnXIOErrorHandler (*)(FnXIOErrorHandler);
+    using FnXIQueryDevice = XIDeviceInfoMin* (*)(void*, int, int*);
+    using FnXIFreeDeviceInfo = void (*)(XIDeviceInfoMin*);
+    using FnXIChangeProperty = void (*)(void*, int, unsigned long, unsigned long, int, int,
+                                        const unsigned char*, int);
+
+    static inline thread_local sigjmp_buf g_xio_env_;
+    static inline thread_local bool g_xio_armed_ = false;
+
+    static int quiet_x_error_handler(void*, void*) { return 0; }
+    static int quiet_xio_error_handler(void*) {
+        if (g_xio_armed_) {
+            g_xio_armed_ = false;
+            siglongjmp(g_xio_env_, 1);
+        }
+        return 0;
+    }
+
+    bool ensure_libs() {
+        if (libs_attempted_) return libs_ok_;
+        libs_attempted_ = true;
+        x11_dl_ = dlopen("libX11.so.6", RTLD_LAZY);
+        xi_dl_  = dlopen("libXi.so.6", RTLD_LAZY);
+        if (!x11_dl_ || !xi_dl_) return false;
+        pXOpenDisplay       = reinterpret_cast<FnXOpenDisplay>(dlsym(x11_dl_, "XOpenDisplay"));
+        pXCloseDisplay      = reinterpret_cast<FnXCloseDisplay>(dlsym(x11_dl_, "XCloseDisplay"));
+        pXDefaultRootWindow = reinterpret_cast<FnXDefaultRootWindow>(dlsym(x11_dl_, "XDefaultRootWindow"));
+        pXInternAtom        = reinterpret_cast<FnXInternAtom>(dlsym(x11_dl_, "XInternAtom"));
+        pXGetWindowProperty = reinterpret_cast<FnXGetWindowProperty>(dlsym(x11_dl_, "XGetWindowProperty"));
+        pXFree              = reinterpret_cast<FnXFree>(dlsym(x11_dl_, "XFree"));
+        pXSync              = reinterpret_cast<FnXSync>(dlsym(x11_dl_, "XSync"));
+        pXSetErrorHandler   = reinterpret_cast<FnXSetErrorHandler>(dlsym(x11_dl_, "XSetErrorHandler"));
+        pXSetIOErrorHandler = reinterpret_cast<FnXSetIOErrorHandler>(dlsym(x11_dl_, "XSetIOErrorHandler"));
+        pXIQueryDevice      = reinterpret_cast<FnXIQueryDevice>(dlsym(xi_dl_, "XIQueryDevice"));
+        pXIFreeDeviceInfo   = reinterpret_cast<FnXIFreeDeviceInfo>(dlsym(xi_dl_, "XIFreeDeviceInfo"));
+        pXIChangeProperty   = reinterpret_cast<FnXIChangeProperty>(dlsym(xi_dl_, "XIChangeProperty"));
+        libs_ok_ = pXOpenDisplay && pXCloseDisplay && pXDefaultRootWindow && pXInternAtom
+                && pXGetWindowProperty && pXFree && pXSync && pXIQueryDevice
+                && pXIFreeDeviceInfo && pXIChangeProperty;
+        if (libs_ok_ && pXSetErrorHandler) {
+            pXSetErrorHandler(&quiet_x_error_handler);
+        }
+        if (libs_ok_ && pXSetIOErrorHandler) {
+            pXSetIOErrorHandler(&quiet_xio_error_handler);
+        }
+        return libs_ok_;
+    }
+
+    bool set_display_touch_ctm(uint32_t display_num, float sx, float sy) {
+        if (display_num < 1 || display_num > 64 || !ensure_libs()) return false;
+        char sock_path[64];
+        std::snprintf(sock_path, sizeof(sock_path), "/tmp/.X11-unix/X%u", display_num);
+        if (access(sock_path, R_OK | W_OK) != 0) return false;
+
+        char dname[32];
+        std::snprintf(dname, sizeof(dname), ":%u", display_num);
+
+        // Guard against libX11's fatal XIOError calling exit(1) if a nested Xwayland exits mid-call
+        if (sigsetjmp(g_xio_env_, 1) != 0) {
+            g_xio_armed_ = false;
+            return false;
+        }
+        g_xio_armed_ = true;
+
+        void* dpy = pXOpenDisplay(dname);
+        if (!dpy) {
+            g_xio_armed_ = false;
+            return false;
+        }
+
+        bool changed = false;
+        const unsigned long root = pXDefaultRootWindow(dpy);
+        const unsigned long gs_atom = pXInternAtom(dpy, "GAMESCOPE_XWAYLAND_SERVER_ID", 1);
+        if (gs_atom != 0) {
+            unsigned long atype = 0, nitems = 0, bytes_after = 0;
+            int afmt = 0;
+            unsigned char* prop = nullptr;
+            // XA_CARDINAL = 6
+            if (pXGetWindowProperty(dpy, root, gs_atom, 0, 1, 0, 6,
+                                    &atype, &afmt, &nitems, &bytes_after, &prop) == 0
+                && prop && nitems == 1 && afmt == 32) {
+                unsigned long srv_id = 0;
+                std::memcpy(&srv_id, prop, sizeof(srv_id));
+                if (srv_id >= 1) {
+                    const unsigned long ctm_atom = pXInternAtom(dpy, "Coordinate Transformation Matrix", 0);
+                    const unsigned long flt_atom = pXInternAtom(dpy, "FLOAT", 0);
+                    if (ctm_atom != 0 && flt_atom != 0) {
+                        int ndevs = 0;
+                        XIDeviceInfoMin* devs = pXIQueryDevice(dpy, 0 /* XIAllDevices */, &ndevs);
+                        if (devs) {
+                            const float mat[9] = {sx, 0.0f, 0.0f, 0.0f, sy, 0.0f, 0.0f, 0.0f, 1.0f};
+                            for (int i = 0; i < ndevs; ++i) {
+                                if (devs[i].name && std::strncmp(devs[i].name, "xwayland-touch", 14) == 0) {
+                                    pXIChangeProperty(dpy, devs[i].deviceid, ctm_atom, flt_atom,
+                                                      32, 0 /* PropModeReplace */,
+                                                      reinterpret_cast<const unsigned char*>(mat), 9);
+                                    changed = true;
+                                }
+                            }
+                            pXIFreeDeviceInfo(devs);
+                        }
+                        if (changed) pXSync(dpy, 0);
+                    }
+                }
+            }
+            if (prop) pXFree(prop);
+        }
+        pXCloseDisplay(dpy);
+        g_xio_armed_ = false;
+        return changed;
+    }
+
+    bool libs_attempted_ = false;
+    bool libs_ok_ = false;
+    void* x11_dl_ = nullptr;
+    void* xi_dl_ = nullptr;
+    FnXOpenDisplay pXOpenDisplay = nullptr;
+    FnXCloseDisplay pXCloseDisplay = nullptr;
+    FnXDefaultRootWindow pXDefaultRootWindow = nullptr;
+    FnXInternAtom pXInternAtom = nullptr;
+    FnXGetWindowProperty pXGetWindowProperty = nullptr;
+    FnXFree pXFree = nullptr;
+    FnXSync pXSync = nullptr;
+    FnXSetErrorHandler pXSetErrorHandler = nullptr;
+    FnXSetIOErrorHandler pXSetIOErrorHandler = nullptr;
+    FnXIQueryDevice pXIQueryDevice = nullptr;
+    FnXIFreeDeviceInfo pXIFreeDeviceInfo = nullptr;
+    FnXIChangeProperty pXIChangeProperty = nullptr;
+
+    bool scaled_ = false;
+    uint64_t owner_conn_id_ = 0;
+    uint32_t active_display_ = 0;
+    float cur_sx_ = 1.0f;
+    float cur_sy_ = 1.0f;
+};
 
 // =========================================================================
 // IEEE-754 f32 -> f16
@@ -224,12 +448,21 @@ public:
         return file_exists(omni_model_path());
     }
 
-    bool is_loaded() const { return xv_loaded_ || sr_loaded_ || omni_loaded_; }
+    std::string omni_2x_model_path() const {
+        return model_dir_ + "/xdna_omni_2x_480x272_int8.onnx";
+    }
+
+    bool has_omni_2x_model() const {
+        return file_exists(omni_2x_model_path());
+    }
+
+    bool is_loaded() const { return xv_loaded_ || sr_loaded_ || omni_loaded_ || omni_2x_loaded_; }
     bool xv_loaded() const { return xv_loaded_; }
     uint32_t loaded_models_mask() const {
         return (xv_loaded_ ? allyfg::LOADED_VFI : 0u)
              | (sr_loaded_ ? allyfg::LOADED_TSR : 0u)
              | (omni_loaded_ ? allyfg::LOADED_OMNI : 0u)
+             | (omni_2x_loaded_ ? allyfg::LOADED_OMNI_2X : 0u)
              | (concurrent_sr_vfi_unsupported_ ? allyfg::LOADED_NO_CONCURRENT_SR_VFI : 0u);
     }
     bool concurrent_sr_vfi_unsupported() const { return concurrent_sr_vfi_unsupported_; }
@@ -306,10 +539,11 @@ public:
         try {
             sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
         } catch (const std::exception&) {
-            if (sr_loaded_ || omni_loaded_) {
+            if (sr_loaded_ || omni_loaded_ || omni_2x_loaded_) {
                 const bool had_sr = sr_loaded_;
                 unload_sr();
                 unload_omni();
+                unload_omni_2x();
                 sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
                 if (had_sr) concurrent_sr_vfi_unsupported_ = true;
             } else {
@@ -373,6 +607,9 @@ public:
         if (omni_loaded_) {
             unload_omni();
         }
+        if (omni_2x_loaded_) {
+            unload_omni_2x();
+        }
         if (concurrent_sr_vfi_unsupported_ && xv_loaded_) {
             unload_xdna();
         }
@@ -380,10 +617,11 @@ public:
             sess_sr_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
         } catch (const std::exception&) {
             // If XRT columns were busy with XDNA-VFI or XDNA-Omni, unload and retry cleanly
-            if (xv_loaded_ || omni_loaded_) {
+            if (xv_loaded_ || omni_loaded_ || omni_2x_loaded_) {
                 const bool had_xv = xv_loaded_;
                 unload_xdna();
                 unload_omni();
+                unload_omni_2x();
                 sess_sr_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
                 if (had_xv) concurrent_sr_vfi_unsupported_ = true;
             } else {
@@ -459,12 +697,16 @@ public:
         }
         so.AppendExecutionProvider_V2(*env_, npu_devs_, opts);
 
+        if (omni_2x_loaded_) {
+            unload_omni_2x();
+        }
         try {
             sess_omni_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
         } catch (const std::exception&) {
-            if (sr_loaded_ || xv_loaded_) {
+            if (sr_loaded_ || xv_loaded_ || omni_2x_loaded_) {
                 unload_sr();
                 unload_xdna();
+                unload_omni_2x();
                 sess_omni_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
             } else {
                 throw;
@@ -481,6 +723,99 @@ public:
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-Omni v2 (fused 720p->1080p SR + 320x180 VFI XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
         std::fflush(stderr);
+    }
+
+    void ensure_omni_2x_loaded() {
+        if (omni_2x_loaded_) return;
+        std::string mpath = omni_2x_model_path();
+        if (!file_exists(mpath)) {
+            throw std::runtime_error("XDNA-Omni-2x ONNX model not installed");
+        }
+        auto t0 = Clock::now();
+        ensure_env();
+
+        std::string cache_dir = base_dir_ + "/cache";
+        mkdir(cache_dir.c_str(), 0755);
+
+        uint64_t h = 14695981039346656037ULL;
+        {
+            std::ifstream mf(mpath, std::ios::binary);
+            char buf[65536];
+            while (mf) {
+                mf.read(buf, sizeof(buf));
+                std::streamsize n = mf.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<uint8_t>(buf[i]);
+                    h *= 1099511628211ULL;
+                }
+            }
+        }
+        char key_buf[64];
+        std::snprintf(key_buf, sizeof(key_buf), "xdna_omni_2x_o3_%016llx", static_cast<unsigned long long>(h));
+
+        Ort::SessionOptions so;
+        so.SetIntraOpNumThreads(1);
+        so.SetInterOpNumThreads(1);
+        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        so.AddConfigEntry("session.inter_op.allow_spinning", "0");
+
+        std::unordered_map<std::string, std::string> opts;
+        opts["cache_dir"] = cache_dir;
+        opts["cache_key"] = key_buf;
+        opts["enable_cache_file_io_in_mem"] = "0";
+        opts["target"] = "X2";
+        opts["opt_level"] = "3";
+        if (file_exists(xclbin_path())) {
+            opts["xclbin"] = xclbin_path();
+        }
+        so.AppendExecutionProvider_V2(*env_, npu_devs_, opts);
+
+        if (omni_loaded_) {
+            unload_omni();
+        }
+        if (sr_loaded_) {
+            unload_sr();
+        }
+        try {
+            sess_omni_2x_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
+        } catch (const std::exception&) {
+            if (sr_loaded_ || xv_loaded_ || omni_loaded_) {
+                unload_sr();
+                unload_xdna();
+                unload_omni();
+                sess_omni_2x_ = std::make_unique<Ort::Session>(*env_, mpath.c_str(), so);
+            } else {
+                throw;
+            }
+        }
+
+        auto ti = sess_omni_2x_->GetInputTypeInfo(0);
+        auto shp = ti.GetTensorTypeAndShapeInfo().GetShape();
+        if (shp.size() != 4 || shp[1] != 12
+            || shp[2] != static_cast<int64_t>(allyfg::SR2X_PAD_H)
+            || shp[3] != static_cast<int64_t>(allyfg::SR2X_GRID_W)) {
+            sess_omni_2x_.reset();
+            throw std::runtime_error("Unexpected XDNA-Omni-2x input dimensions (expected [1,12,272,480])");
+        }
+
+        const size_t grid_hw = static_cast<size_t>(allyfg::SR2X_PAD_H) * allyfg::SR2X_GRID_W;
+        omni2x_curr_.assign(12 * grid_hw, 0);
+        omni2x_prev_.assign(12 * grid_hw, 0);
+        omni2x_state_.assign(allyfg::SR_STATE_CH * grid_hw, 0);
+        omni2x_next_state_.assign(allyfg::SR_STATE_CH * grid_hw, 0);
+        omni_2x_loaded_ = true;
+        reset_omni_2x_ring();
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-Omni-2x (fused 540p->1080p SR + 240x135 VFI XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
+        std::fflush(stderr);
+    }
+
+    void unload_omni_2x() {
+        if (!omni_2x_loaded_) return;
+        sess_omni_2x_.reset();
+        omni_2x_loaded_ = false;
+        reset_omni_2x_ring();
     }
 
     void unload_omni() {
@@ -506,6 +841,7 @@ public:
 
     void unload() {
         if (!is_loaded()) return;
+        unload_omni_2x();
         unload_omni();
         unload_sr();
         unload_xdna();
@@ -539,6 +875,19 @@ public:
         if (omni_owner_ == 0 || omni_owner_ == client_key) reset_omni_ring();
     }
 
+    void reset_omni_2x_ring() {
+        omni2x_primed_ = false;
+        omni2x_static_streak_ = 0;
+        omni2x_prev_gen_ = 0;
+        omni2x_prev_frame_id_ = 0;
+        omni2x_owner_ = 0;
+        std::fill(omni2x_state_.begin(), omni2x_state_.end(), static_cast<int8_t>(0));
+    }
+
+    void reset_omni_2x_ring_if_owner(uint64_t client_key) {
+        if (omni2x_owner_ == 0 || omni2x_owner_ == client_key) reset_omni_2x_ring();
+    }
+
     void reset_sr_ring() {
         sr_primed_ = false;
         sr_prev_gen_ = 0;
@@ -554,6 +903,287 @@ public:
         reset_vfi_ring();
         reset_sr_ring();
         reset_omni_ring();
+        reset_omni_2x_ring();
+    }
+
+    // ---------------------------------------------------------------------
+    // XDNA-Omni-2x: Single-Pass 540p->1080p SR + optional 240x135 VFI Flow!
+    // Serves BOTH OP_SR_PROCESS (fg_slot == nullptr) AND OP_SR_FG_PROCESS!
+    // ---------------------------------------------------------------------
+    void process_omni_2x_slot(allyfg::SrShmSlot& sr_slot, allyfg::ShmSlot* fg_slot, uint64_t client_key = 0) {
+        sr_slot.ready = 0;
+        sr_slot.scene_cut = 0;
+        sr_slot.status = 0;
+        sr_slot.resp_seq = sr_slot.seq;
+        sr_slot.out_w = allyfg::SR2X_GRID_W;
+        sr_slot.out_h = allyfg::SR2X_GRID_H;
+        sr_slot.npu_ms = 0.0f;
+        sr_slot.cpu_glue_ms = 0.0f;
+
+        if (fg_slot) {
+            fg_slot->status = 0;
+            fg_slot->ready = 0;
+            fg_slot->scene_cut = 0;
+            fg_slot->is_static = 0;
+            fg_slot->resp_seq = fg_slot->seq;
+            fg_slot->out_model_id = allyfg::MODEL_XDNA_OMNI_2X;
+            fg_slot->out_w = allyfg::OMNI2X_OUT_W;
+            fg_slot->out_h = allyfg::OMNI2X_OUT_H;
+            fg_slot->out_planes = allyfg::OMNI2X_PLANES;
+            fg_slot->npu_ms = 0.0f;
+            fg_slot->cpu_glue_ms = 0.0f;
+        }
+
+        if (!has_omni_2x_model() || sr_slot.in_w != allyfg::SR2X_IN_W || sr_slot.in_h != allyfg::SR2X_IN_H) {
+            sr_slot.status = 1;
+            if (fg_slot) fg_slot->status = 1;
+            return;
+        }
+
+        ensure_omni_2x_loaded();
+        active_model_ = allyfg::MODEL_XDNA_OMNI_2X;
+        omni2x_owner_ = client_key;
+
+        auto t_total = Clock::now();
+        const uint64_t scoped_gen = (client_key << 24) ^ sr_slot.gen ^ 0x4F4D3258ULL;
+        const bool bgra = (sr_slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
+        const bool skip_static = fg_slot ? ((fg_slot->flags & allyfg::FLAG_SKIP_STATIC) != 0) : false;
+        constexpr uint32_t GW = allyfg::SR2X_GRID_W; // 480
+        constexpr uint32_t GH = allyfg::SR2X_GRID_H; // 270 active rows
+        constexpr uint32_t PH = allyfg::SR2X_PAD_H;  // 272 padded NPU rows
+        constexpr size_t pad_plane = static_cast<size_t>(GW) * PH;
+        constexpr size_t act_plane = static_cast<size_t>(GW) * GH;
+        const uint8_t* px = sr_slot.in_pixels;
+        const int8_t* lut = u8_to_i8_lut_.data();
+
+        // 1. 4-thread S2D(2) RGBA8/BGRA8 (960x540) -> INT8 [12, 272, 480]
+        pool_.parallel_for(4, [&](int chunk) {
+            const uint32_t y0 = (GH * static_cast<uint32_t>(chunk)) / 4u;
+            const uint32_t y1 = (GH * static_cast<uint32_t>(chunk + 1)) / 4u;
+            for (uint32_t by = y0; by < y1; ++by) {
+                const uint8_t* row0 = px + static_cast<size_t>(by * 2u) * allyfg::SR2X_IN_W * 4u;
+                const uint8_t* row1 = row0 + static_cast<size_t>(allyfg::SR2X_IN_W) * 4u;
+                const size_t dst_row = static_cast<size_t>(by) * GW;
+                int8_t* c0  = omni2x_curr_.data() + 0  * pad_plane + dst_row;
+                int8_t* c1  = omni2x_curr_.data() + 1  * pad_plane + dst_row;
+                int8_t* c2  = omni2x_curr_.data() + 2  * pad_plane + dst_row;
+                int8_t* c3  = omni2x_curr_.data() + 3  * pad_plane + dst_row;
+                int8_t* c4  = omni2x_curr_.data() + 4  * pad_plane + dst_row;
+                int8_t* c5  = omni2x_curr_.data() + 5  * pad_plane + dst_row;
+                int8_t* c6  = omni2x_curr_.data() + 6  * pad_plane + dst_row;
+                int8_t* c7  = omni2x_curr_.data() + 7  * pad_plane + dst_row;
+                int8_t* c8  = omni2x_curr_.data() + 8  * pad_plane + dst_row;
+                int8_t* c9  = omni2x_curr_.data() + 9  * pad_plane + dst_row;
+                int8_t* c10 = omni2x_curr_.data() + 10 * pad_plane + dst_row;
+                int8_t* c11 = omni2x_curr_.data() + 11 * pad_plane + dst_row;
+                if (bgra) {
+                    for (uint32_t bx = 0; bx < GW; ++bx) {
+                        const uint8_t* p00 = row0 + bx * 8u;
+                        const uint8_t* p01 = p00 + 4u;
+                        const uint8_t* p10 = row1 + bx * 8u;
+                        const uint8_t* p11 = p10 + 4u;
+                        c0[bx]  = lut[p00[2]]; c1[bx]  = lut[p00[1]]; c2[bx]  = lut[p00[0]];
+                        c3[bx]  = lut[p01[2]]; c4[bx]  = lut[p01[1]]; c5[bx]  = lut[p01[0]];
+                        c6[bx]  = lut[p10[2]]; c7[bx]  = lut[p10[1]]; c8[bx]  = lut[p10[0]];
+                        c9[bx]  = lut[p11[2]]; c10[bx] = lut[p11[1]]; c11[bx] = lut[p11[0]];
+                    }
+                } else {
+                    for (uint32_t bx = 0; bx < GW; ++bx) {
+                        const uint8_t* p00 = row0 + bx * 8u;
+                        const uint8_t* p01 = p00 + 4u;
+                        const uint8_t* p10 = row1 + bx * 8u;
+                        const uint8_t* p11 = p10 + 4u;
+                        c0[bx]  = lut[p00[0]]; c1[bx]  = lut[p00[1]]; c2[bx]  = lut[p00[2]];
+                        c3[bx]  = lut[p01[0]]; c4[bx]  = lut[p01[1]]; c5[bx]  = lut[p01[2]];
+                        c6[bx]  = lut[p10[0]]; c7[bx]  = lut[p10[1]]; c8[bx]  = lut[p10[2]];
+                        c9[bx]  = lut[p11[0]]; c10[bx] = lut[p11[1]]; c11[bx] = lut[p11[2]];
+                    }
+                }
+            }
+        });
+
+        // Bottom-replicate LR row 539 into S2D pad rows 270..271 (exact match to F.pad(..., mode="replicate") + s2d_2x!)
+        // In S2D row 269, channels 6..11 hold LR row 539; padded rows 270..271 have row0 = row1 = LR row 539.
+        for (uint32_t sub = 0; sub < 6u; ++sub) {
+            const int8_t* src_bot = omni2x_curr_.data() + (6u + sub) * pad_plane + static_cast<size_t>(GH - 1u) * GW;
+            for (uint32_t by = GH; by < PH; ++by) {
+                std::memcpy(omni2x_curr_.data() + sub * pad_plane + static_cast<size_t>(by) * GW, src_bot, GW);
+                std::memcpy(omni2x_curr_.data() + (6u + sub) * pad_plane + static_cast<size_t>(by) * GW, src_bot, GW);
+            }
+        }
+
+        // 2. Fast subsampled scene-cut & static check over active 480x270 rows
+        bool reset_state = (!omni2x_primed_ || scoped_gen != omni2x_prev_gen_);
+        bool is_cut = false;
+        bool is_st = false;
+        if (!reset_state && !skip_static) {
+            constexpr float inv256 = 1.0f / 256.0f;
+            float sad = 0.0f;
+            uint32_t cnt = 0;
+            uint32_t h_prev[3][16] = {};
+            uint32_t h_curr[3][16] = {};
+            for (size_t p = 0; p < act_plane; p += 23) {
+                for (int ch = 0; ch < 3; ++ch) {
+                    const size_t idx = static_cast<size_t>(ch) * pad_plane + p;
+                    const int a = static_cast<int>(omni2x_prev_[idx]) + 128;
+                    const int b = static_cast<int>(omni2x_curr_[idx]) + 128;
+                    sad += static_cast<float>(std::abs(b - a)) * inv256;
+                    h_prev[ch][a >> 4]++;
+                    h_curr[ch][b >> 4]++;
+                }
+                cnt++;
+            }
+            const float mean_diff = sad / static_cast<float>(std::max(1u, cnt * 3u));
+            if (fg_slot) fg_slot->mean_diff = mean_diff;
+            const float inv_cnt = 1.0f / static_cast<float>(std::max(1u, cnt));
+            float hist_sum = 0.0f;
+            for (int ch = 0; ch < 3; ++ch) {
+                for (int b = 0; b < 16; ++b) {
+                    hist_sum += std::fabs(static_cast<float>(h_curr[ch][b]) - static_cast<float>(h_prev[ch][b])) * inv_cnt;
+                }
+            }
+            const float rgb_hist_l1 = hist_sum / 3.0f;
+            is_cut = is_scene_cut(mean_diff, rgb_hist_l1);
+            // Fused XDNA-Omni-2x runs the NPU every frame for SR anyway, so skipping FG flow saves
+            // zero NPU time while causing 1x/2x judder on slow pans or dark indoor scenes. Only
+            // pause interpolation when the image is genuinely frozen for >= 30 consecutive frames,
+            // with zero sticky hysteresis so motion resumes on the very first moving frame.
+            constexpr float FROZEN_DIFF_THR = 0.00015f;
+            constexpr uint32_t FROZEN_STREAK_MIN = 30u;
+            if (is_cut) {
+                reset_state = true;
+                sr_slot.scene_cut = 1u;
+                if (fg_slot) fg_slot->scene_cut = 1u;
+                omni2x_static_streak_ = 0;
+                is_st = false;
+            } else if (fg_slot != nullptr && mean_diff < FROZEN_DIFF_THR) {
+                if (omni2x_static_streak_ < FROZEN_STREAK_MIN) omni2x_static_streak_++;
+                is_st = (omni2x_static_streak_ >= FROZEN_STREAK_MIN);
+                if (is_st) fg_slot->is_static = 1u;
+            } else {
+                omni2x_static_streak_ = 0;
+                is_st = false;
+            }
+        } else {
+            if (fg_slot) fg_slot->mean_diff = 0.0f;
+            omni2x_static_streak_ = 0;
+        }
+
+        if (reset_state) {
+            std::memcpy(omni2x_prev_.data(), omni2x_curr_.data(), omni2x_curr_.size());
+            std::fill(omni2x_state_.begin(), omni2x_state_.end(), static_cast<int8_t>(0));
+        }
+
+        // 3. ONE fused XDNA-Omni-2x NPU pass (~6.8 ms) -> emits out_res + out_state + out_flow!
+        const char* in_n[]  = {"in_curr", "in_prev", "in_state"};
+        const char* out_n[] = {"out_res", "out_state", "out_flow"};
+        int64_t shp12[] = {1, 12, static_cast<int64_t>(PH), static_cast<int64_t>(GW)};
+        int64_t shp8[]  = {1, static_cast<int64_t>(allyfg::SR_STATE_CH), static_cast<int64_t>(PH), static_cast<int64_t>(GW)};
+        std::vector<Ort::Value> ins;
+        ins.reserve(3);
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, omni2x_curr_.data(), omni2x_curr_.size(), shp12, 4));
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, omni2x_prev_.data(), omni2x_prev_.size(), shp12, 4));
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, omni2x_state_.data(), omni2x_state_.size(), shp8, 4));
+
+        auto t_npu = Clock::now();
+        auto outs = sess_omni_2x_->Run(Ort::RunOptions{nullptr}, in_n, ins.data(), 3, out_n, 3);
+        double npu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_npu).count();
+
+        if (outs.size() != 3) {
+            throw std::runtime_error("Unexpected XDNA-Omni-2x output tensor count");
+        }
+        auto ti0 = outs[0].GetTensorTypeAndShapeInfo();
+        auto ti1 = outs[1].GetTensorTypeAndShapeInfo();
+        auto ti2 = outs[2].GetTensorTypeAndShapeInfo();
+        constexpr size_t SRC_FHW = static_cast<size_t>(allyfg::OMNI2X_PAD_H) * allyfg::OMNI2X_OUT_W; // 136 * 240
+        constexpr size_t DST_FHW = allyfg::OMNI2X_OUT_HW;                                            // 135 * 240
+        if (ti0.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            || ti0.GetElementCount() != static_cast<size_t>(allyfg::SR2X_RES_CH) * pad_plane) {
+            throw std::runtime_error("Unexpected XDNA-Omni-2x SR residual tensor type/size");
+        }
+        if (ti1.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            || ti1.GetElementCount() != omni2x_next_state_.size()) {
+            throw std::runtime_error("Unexpected XDNA-Omni-2x state tensor type/size");
+        }
+        if (ti2.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            || ti2.GetElementCount() != 16 * SRC_FHW) {
+            throw std::runtime_error("Unexpected XDNA-Omni-2x flow tensor type/size");
+        }
+
+        // 4. Copy top 270 active rows per channel of SR residual (48*270*480 == 6,220,800 == SR_OUT_BYTES!)
+        const int8_t* raw_res = outs[0].GetTensorData<int8_t>();
+        for (uint32_t ch = 0; ch < allyfg::SR2X_RES_CH; ++ch) {
+            std::memcpy(sr_slot.out_res_i8 + static_cast<size_t>(ch) * act_plane,
+                        raw_res + static_cast<size_t>(ch) * pad_plane,
+                        act_plane);
+        }
+        std::memcpy(omni2x_next_state_.data(), outs[1].GetTensorData<int8_t>(), omni2x_next_state_.size());
+        sr_slot.ready = 1u;
+
+        // 5. If FG requested, pack top 135 active rows (240x135) of 4-plane RGBA16F flow/logits/aux via LUTs
+        if (fg_slot) {
+            const bool emit_flow = (!reset_state && !is_st);
+            if (emit_flow) {
+                const int8_t* raw = outs[2].GetTensorData<int8_t>();
+                uint16_t* pack_a   = fg_slot->out_pack_f16;
+                uint16_t* pack_b   = pack_a   + DST_FHW * 4;
+                uint16_t* pack_c   = pack_b   + DST_FHW * 4;
+                uint16_t* pack_aux = pack_c   + DST_FHW * 4;
+
+                const uint16_t* lf = lut_flow_f16_.data()  + 128;
+                const uint16_t* ll = lut_logit_f16_.data() + 128;
+                const uint16_t* la = lut_acc_f16_.data()   + 128;
+                const uint16_t* ls = lut_sig6_f16_.data()  + 128;
+
+                pool_.parallel_for(4, [&](int chunk) {
+                    const size_t i0 = (DST_FHW * static_cast<size_t>(chunk)) / 4u;
+                    const size_t i1 = (DST_FHW * static_cast<size_t>(chunk + 1)) / 4u;
+                    for (size_t i = i0; i < i1; ++i) {
+                        const size_t d = i * 4;
+                        pack_a[d + 0]   = lf[raw[ 0 * SRC_FHW + i]];
+                        pack_a[d + 1]   = lf[raw[ 1 * SRC_FHW + i]];
+                        pack_a[d + 2]   = lf[raw[ 2 * SRC_FHW + i]];
+                        pack_a[d + 3]   = lf[raw[ 3 * SRC_FHW + i]];
+                        pack_b[d + 0]   = lf[raw[ 4 * SRC_FHW + i]];
+                        pack_b[d + 1]   = lf[raw[ 5 * SRC_FHW + i]];
+                        pack_b[d + 2]   = lf[raw[ 6 * SRC_FHW + i]];
+                        pack_b[d + 3]   = lf[raw[ 7 * SRC_FHW + i]];
+                        pack_c[d + 0]   = ll[raw[ 8 * SRC_FHW + i]];
+                        pack_c[d + 1]   = ll[raw[ 9 * SRC_FHW + i]];
+                        pack_c[d + 2]   = ll[raw[10 * SRC_FHW + i]];
+                        pack_c[d + 3]   = ll[raw[11 * SRC_FHW + i]];
+                        pack_aux[d + 0] = la[raw[12 * SRC_FHW + i]];
+                        pack_aux[d + 1] = la[raw[13 * SRC_FHW + i]];
+                        pack_aux[d + 2] = ls[raw[14 * SRC_FHW + i]];
+                        pack_aux[d + 3] = ls[raw[15 * SRC_FHW + i]];
+                    }
+                });
+                fg_slot->pair_a = omni2x_prev_frame_id_;
+                fg_slot->pair_b = fg_slot->seq;
+                fg_slot->ready = 1u;
+            } else if (is_cut || is_st) {
+                fg_slot->pair_a = omni2x_prev_frame_id_;
+                fg_slot->pair_b = fg_slot->seq;
+                fg_slot->ready = 1u;
+            }
+        }
+
+        if (!is_st) {
+            std::swap(omni2x_prev_, omni2x_curr_);
+            std::swap(omni2x_state_, omni2x_next_state_);
+            if (fg_slot) omni2x_prev_frame_id_ = fg_slot->seq;
+        }
+        omni2x_primed_ = true;
+        omni2x_prev_gen_ = scoped_gen;
+
+        double tot_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_total).count();
+        float cpu_ms = static_cast<float>(std::max(0.0, tot_ms - npu_ms));
+        sr_slot.npu_ms = static_cast<float>(npu_ms);
+        sr_slot.cpu_glue_ms = cpu_ms;
+        if (fg_slot) {
+            fg_slot->npu_ms = static_cast<float>(npu_ms);
+            fg_slot->cpu_glue_ms = cpu_ms;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -679,18 +1309,25 @@ public:
             }
             const float rgb_hist_l1 = hist_sum / 3.0f;
             is_cut = is_scene_cut(mean_diff, rgb_hist_l1);
-            const float static_thr = (omni_static_streak_ >= 10) ? 0.0035f : 0.0008f;
-            is_st = !is_cut && (mean_diff < static_thr);
+            // Fused XDNA-Omni runs the NPU every frame for SR anyway, so skipping FG flow saves
+            // zero NPU time while causing 1x/2x judder on slow pans or dark indoor scenes. Only
+            // pause interpolation when the image is genuinely frozen for >= 30 consecutive frames,
+            // with zero sticky hysteresis so motion resumes on the very first moving frame.
+            constexpr float FROZEN_DIFF_THR = 0.00015f;
+            constexpr uint32_t FROZEN_STREAK_MIN = 30u;
             if (is_cut) {
                 reset_state = true;
                 sr_slot.scene_cut = 1u;
                 fg_slot.scene_cut = 1u;
                 omni_static_streak_ = 0;
-            } else if (is_st) {
-                omni_static_streak_++;
-                fg_slot.is_static = 1u;
+                is_st = false;
+            } else if (mean_diff < FROZEN_DIFF_THR) {
+                if (omni_static_streak_ < FROZEN_STREAK_MIN) omni_static_streak_++;
+                is_st = (omni_static_streak_ >= FROZEN_STREAK_MIN);
+                if (is_st) fg_slot.is_static = 1u;
             } else {
                 omni_static_streak_ = 0;
+                is_st = false;
             }
         } else {
             fg_slot.mean_diff = 0.0f;
@@ -1117,11 +1754,19 @@ private:
             const float rgb_hist_l1 = hist_sum / 3.0f;
             const bool cut = is_scene_cut(mean_diff, rgb_hist_l1);
             slot.scene_cut = cut ? 1u : 0u;
-            const float static_thr = (static_streak_ >= 10) ? 0.0035f : 0.0008f;
-            const bool is_st = !cut && (mean_diff < static_thr);
+            // Only skip standalone VFI when genuinely frozen for >= 20 consecutive frames
+            // (eliminates 1x/2x micro-stutter on dark indoor scenes & slow camera drift).
+            constexpr float FROZEN_DIFF_THR = 0.00015f;
+            constexpr uint32_t FROZEN_STREAK_MIN = 20u;
+            bool is_st = false;
+            if (!cut && mean_diff < FROZEN_DIFF_THR) {
+                if (static_streak_ < FROZEN_STREAK_MIN) static_streak_++;
+                is_st = (static_streak_ >= FROZEN_STREAK_MIN);
+            } else {
+                static_streak_ = 0;
+            }
             slot.is_static = is_st ? 1u : 0u;
             if (is_st) {
-                static_streak_++;
                 slot.pair_a = prev_frame_id_;
                 slot.pair_b = slot.seq;
                 slot.npu_ms = 0.0f;
@@ -1129,7 +1774,6 @@ private:
                 slot.ready = 1u;
                 return;
             }
-            static_streak_ = 0;
         } else {
             slot.mean_diff = 0.0f;
             static_streak_ = 0;
@@ -1265,7 +1909,7 @@ private:
     bool sr_primed_ = false;
     uint64_t sr_prev_gen_ = 0;
 
-    // XDNA-Omni v1 (fused 720p->1080p SR + 320x180 VFI) session & ping-pong buffers
+    // XDNA-Omni v1/v2 (fused 720p->1080p SR + 320x180 VFI) session & ping-pong buffers
     std::unique_ptr<Ort::Session> sess_omni_;
     bool omni_loaded_ = false;
     std::vector<int8_t> omni_curr_, omni_prev_, omni_state_, omni_next_state_;
@@ -1273,6 +1917,16 @@ private:
     uint32_t omni_static_streak_ = 0;
     uint64_t omni_prev_gen_ = 0;
     uint64_t omni_prev_frame_id_ = 0;
+
+    // XDNA-Omni-2x (fused 540p->1080p SR + 240x135 VFI) session & ping-pong buffers
+    std::unique_ptr<Ort::Session> sess_omni_2x_;
+    bool omni_2x_loaded_ = false;
+    std::vector<int8_t> omni2x_curr_, omni2x_prev_, omni2x_state_, omni2x_next_state_;
+    bool omni2x_primed_ = false;
+    uint32_t omni2x_static_streak_ = 0;
+    uint64_t omni2x_prev_gen_ = 0;
+    uint64_t omni2x_prev_frame_id_ = 0;
+
     std::array<int8_t, 256> u8_to_i8_lut_{};
     std::array<uint16_t, 256> lut_flow_f16_{};
     std::array<uint16_t, 256> lut_logit_f16_{};
@@ -1287,6 +1941,7 @@ private:
     uint64_t vfi_owner_ = 0;
     uint64_t sr_owner_ = 0;
     uint64_t omni_owner_ = 0;
+    uint64_t omni2x_owner_ = 0;
 };
 
 // =========================================================================
@@ -1644,7 +2299,7 @@ int main(int argc, char** argv) {
             double avg_cpu = sum_cpu / 20.0;
             double avg_tot = avg_npu + avg_cpu;
             double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
-            std::printf("BENCH XDNA-VFI v1: npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+            std::printf("BENCH XDNA-VFI (FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
                         avg_npu, avg_cpu, avg_tot, fps);
         };
         auto run_sr_bench = [&]() {
@@ -1676,7 +2331,7 @@ int main(int argc, char** argv) {
             double avg_cpu = sum_cpu / 20.0;
             double avg_tot = avg_npu + avg_cpu;
             double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
-            std::printf("BENCH XDNA-TSR 1.5x: npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+            std::printf("BENCH XDNA-TSR (720p SR): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
                         avg_npu, avg_cpu, avg_tot, fps);
         };
         auto run_omni_bench = [&]() {
@@ -1712,7 +2367,43 @@ int main(int argc, char** argv) {
             double avg_cpu = sum_cpu / 20.0;
             double avg_tot = avg_npu + avg_cpu;
             double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
-            std::printf("BENCH XDNA-Omni v2 (SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+            std::printf("BENCH XDNA-Omni Quality (720p SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+                        avg_npu, avg_cpu, avg_tot, fps);
+        };
+        auto run_omni_2x_bench = [&]() {
+            if (!engine.has_omni_2x_model()) {
+                throw std::runtime_error("XDNA-Omni-2x ONNX model not installed");
+            }
+            auto sr_slot = std::make_unique<allyfg::SrShmSlot>();
+            auto fg_slot = std::make_unique<allyfg::ShmSlot>();
+            std::memset(sr_slot.get(), 0, sizeof(*sr_slot));
+            std::memset(fg_slot.get(), 0, sizeof(*fg_slot));
+            sr_slot->gen = 999;
+            sr_slot->in_w = allyfg::SR2X_IN_W;
+            sr_slot->in_h = allyfg::SR2X_IN_H;
+            fg_slot->gen = 999;
+            fg_slot->flags = allyfg::FLAG_SKIP_STATIC;
+            for (size_t i = 0; i < allyfg::SR2X_IN_BYTES; ++i) {
+                sr_slot->in_pixels[i] = static_cast<uint8_t>((i * 37u) & 255u);
+            }
+            sr_slot->seq = fg_slot->seq = 1; engine.process_omni_2x_slot(*sr_slot, fg_slot.get());
+            sr_slot->seq = fg_slot->seq = 2; engine.process_omni_2x_slot(*sr_slot, fg_slot.get());
+            double sum_npu = 0, sum_cpu = 0;
+            for (int k = 0; k < 20; ++k) {
+                sr_slot->in_pixels[0] = static_cast<uint8_t>(k);
+                sr_slot->seq = fg_slot->seq = 3 + k;
+                engine.process_omni_2x_slot(*sr_slot, fg_slot.get());
+                if (sr_slot->status != 0 || sr_slot->ready == 0) {
+                    throw std::runtime_error("XDNA-Omni-2x bench frame failed");
+                }
+                sum_npu += sr_slot->npu_ms;
+                sum_cpu += sr_slot->cpu_glue_ms;
+            }
+            double avg_npu = sum_npu / 20.0;
+            double avg_cpu = sum_cpu / 20.0;
+            double avg_tot = avg_npu + avg_cpu;
+            double fps = (avg_tot > 1e-6) ? (1000.0 / avg_tot) : 0.0;
+            std::printf("BENCH XDNA-Omni Performance (540p SR+FG): npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
                         avg_npu, avg_cpu, avg_tot, fps);
         };
         try {
@@ -1722,12 +2413,16 @@ int main(int argc, char** argv) {
                 run_sr_bench();
             } else if (bench_model == "omni") {
                 run_omni_bench();
+            } else if (bench_model == "omni2x") {
+                run_omni_2x_bench();
             } else if (bench_model == "both" || bench_model == "all") {
                 if (engine.has_xdna_model()) run_xdna_bench();
                 if (engine.has_sr_model()) run_sr_bench();
                 if (engine.has_omni_model()) run_omni_bench();
+                if (engine.has_omni_2x_model()) run_omni_2x_bench();
             } else {
                 if (engine.has_omni_model()) run_omni_bench();
+                else if (engine.has_omni_2x_model()) run_omni_2x_bench();
                 else if (engine.has_xdna_model()) run_xdna_bench();
                 else run_sr_bench();
             }
@@ -1796,11 +2491,12 @@ int main(int argc, char** argv) {
 
     Telemetry tel;
     tel.model = "xdna_vfi";
-    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
+    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
     if (preload) {
         try {
             if (engine.has_xdna_model()) engine.ensure_xdna_loaded();
             else if (engine.has_omni_model()) engine.ensure_omni_loaded();
+            else if (engine.has_omni_2x_model()) engine.ensure_omni_2x_loaded();
             tel.npu_loaded = engine.is_loaded();
         } catch (const std::exception& e) {
             tel.state = "error";
@@ -1809,15 +2505,17 @@ int main(int argc, char** argv) {
         }
     }
     write_stats(stats_path, tel);
-    std::fprintf(stderr, "[ally-fg-npud] Listening on %s (models: %s, xdna_vfi=%s, xdna_tsr15=%s, xdna_omni=%s)\n",
+    std::fprintf(stderr, "[ally-fg-npud] Listening on %s (models: %s, xdna_vfi=%s, xdna_tsr15=%s, xdna_omni=%s, xdna_omni2x=%s)\n",
                  sock_path.c_str(), model_dir.c_str(),
                  engine.has_xdna_model() ? "yes" : "no",
                  engine.has_sr_model() ? "yes" : "no",
-                 engine.has_omni_model() ? "yes" : "no");
+                 engine.has_omni_model() ? "yes" : "no",
+                 engine.has_omni_2x_model() ? "yes" : "no");
     std::fflush(stderr);
 
     static constexpr size_t MAX_CLIENTS = 16;
     std::vector<std::unique_ptr<ClientConn>> clients;
+    GamescopeTouchScaleGuard touch_guard;
     uint64_t next_conn_id = 1;
     uint64_t active_conn_id = 0;
     uint64_t fg_conn_id = 0;
@@ -1908,7 +2606,8 @@ int main(int argc, char** argv) {
                             auto* reg = static_cast<allyfg::ShmRegion*>(ptr);
                             if (reg->magic == allyfg::IPC_MAGIC && reg->version == allyfg::IPC_VERSION) {
                                 reg->has_sr_model = (engine.has_sr_model() ? allyfg::CAP_SR_TSR : 0u)
-                                                  | (engine.has_omni_model() ? allyfg::CAP_SR_OMNI : 0u);
+                                                  | (engine.has_omni_model() ? allyfg::CAP_SR_OMNI : 0u)
+                                                  | (engine.has_omni_2x_model() ? allyfg::CAP_SR_OMNI_2X : 0u);
                                 __atomic_store_n(&reg->loaded_models, engine.loaded_models_mask(), __ATOMIC_RELEASE);
                                 char name_buf[sizeof(reg->app_name)] = {};
                                 std::memcpy(name_buf, reg->app_name, sizeof(name_buf));
@@ -1967,9 +2666,18 @@ int main(int argc, char** argv) {
                     bool update_tel = false;
                     if (req.op == allyfg::OP_PING) {
                         resp.status = 0;
+                    } else if (req.op == allyfg::OP_SET_VIRTUAL_SR) {
+                        const uint32_t lr_w = req.slot & 0xFFFFu;
+                        const uint32_t lr_h = (req.slot >> 16) & 0xFFFFu;
+                        const uint32_t hr_w = req.mult & 0xFFFFu;
+                        const uint32_t hr_h = (req.mult >> 16) & 0xFFFFu;
+                        const uint32_t disp_num = (req.active > 1u) ? (req.active - 1u) : 0u;
+                        touch_guard.apply(c->conn_id, disp_num, lr_w, lr_h, hr_w, hr_h);
+                        resp.status = 0;
                     } else if (req.op == allyfg::OP_RESET) {
                         engine.reset_vfi_ring_if_owner(c->conn_id);
                         engine.reset_omni_ring_if_owner(c->conn_id);
+                        engine.reset_omni_2x_ring_if_owner(c->conn_id);
                         if (c->conn_id == fg_conn_id && req.active == 0) {
                             tel.fg_active = false;
                             fg_conn_id = 0;
@@ -1978,7 +2686,7 @@ int main(int argc, char** argv) {
                             tel.fg_active = req.active != 0;
                             if (tel.fg_active) fg_conn_id = c->conn_id;
                             else if (fg_conn_id == c->conn_id) fg_conn_id = 0;
-                            if (!tel.fg_active && tel.model == "xdna_omni") {
+                            if (!tel.fg_active && (tel.model == "xdna_omni" || tel.model == "xdna_omni_2x")) {
                                 tel.sr_active = false;
                             }
                             if (!tel.fg_active && !tel.sr_active) {
@@ -1989,6 +2697,7 @@ int main(int argc, char** argv) {
                     } else if (req.op == allyfg::OP_SR_RESET) {
                         engine.reset_sr_ring_if_owner(c->conn_id);
                         engine.reset_omni_ring_if_owner(c->conn_id);
+                        engine.reset_omni_2x_ring_if_owner(c->conn_id);
                         if (active_conn_id == 0 || c->conn_id == active_conn_id) {
                             tel.sr_active = req.active != 0;
                             if (!tel.fg_active && !tel.sr_active) {
@@ -2016,13 +2725,18 @@ int main(int argc, char** argv) {
                         } else {
                             active_conn_id = c->conn_id;
                             update_tel = true;
+                            auto& sr_slot = c->shm->sr_slots[req.slot];
+                            const bool is_2x = (sr_slot.in_w == allyfg::SR2X_IN_W && sr_slot.in_h == allyfg::SR2X_IN_H);
                             try {
-                                auto& sr_slot = c->shm->sr_slots[req.slot];
-                                engine.process_sr_slot(sr_slot, c->conn_id);
+                                if (is_2x) {
+                                    engine.process_omni_2x_slot(sr_slot, nullptr, c->conn_id);
+                                } else {
+                                    engine.process_sr_slot(sr_slot, c->conn_id);
+                                }
                                 sync_loaded_models();
                                 tel.npu_loaded = engine.is_loaded();
-                                tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
-                                tel.model = "xdna_tsr";
+                                tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
+                                tel.model = is_2x ? "xdna_omni_2x" : "xdna_tsr";
                                 tel.sr_active = sr_slot.ready != 0;
                                 if (sr_slot.ready) {
                                     last_npu_work = Clock::now();
@@ -2035,7 +2749,8 @@ int main(int argc, char** argv) {
                                 }
                             } catch (const std::exception& e) {
                                 // Non-fatal for SR: unload broken XRT session so post-resume recovery works cleanly
-                                engine.unload_sr();
+                                if (is_2x) engine.unload_omni_2x();
+                                else engine.unload_sr();
                                 sync_loaded_models();
                                 sr_err_until = Clock::now() + std::chrono::seconds(3);
                                 resp.status = 1;
@@ -2067,14 +2782,22 @@ int main(int argc, char** argv) {
                             update_tel = true;
                             auto& sr_slot = c->shm->sr_slots[req.slot];
                             auto& fg_slot = c->shm->slots[req.slot];
-                            const bool use_omni = engine.has_omni_model()
+                            const bool use_omni_2x = engine.has_omni_2x_model()
+                                                  && (fg_slot.model_id == allyfg::MODEL_XDNA_VFI)
+                                                  && (sr_slot.in_w == allyfg::SR2X_IN_W && sr_slot.in_h == allyfg::SR2X_IN_H);
+                            const bool use_omni = !use_omni_2x
+                                               && engine.has_omni_model()
                                                && (fg_slot.model_id == allyfg::MODEL_XDNA_VFI)
                                                && (sr_slot.in_w == allyfg::SR_IN_W && sr_slot.in_h == allyfg::SR_IN_H);
-                            if (use_omni) {
-                                // Single-pass fused XDNA-Omni v2 (SR + 320x180 VFI in 1 NPU call!)
+                            if (use_omni_2x || use_omni) {
+                                // Single-pass fused XDNA-Omni (720p->1080p) or XDNA-Omni-2x (540p->1080p) in 1 NPU call!
                                 try {
                                     uint32_t prev_m = engine.active_model_id();
-                                    engine.process_omni_slot(sr_slot, fg_slot, c->conn_id);
+                                    if (use_omni_2x) {
+                                        engine.process_omni_2x_slot(sr_slot, &fg_slot, c->conn_id);
+                                    } else {
+                                        engine.process_omni_slot(sr_slot, fg_slot, c->conn_id);
+                                    }
                                     sync_loaded_models();
                                     last_npu_work = Clock::now();
                                     if (engine.active_model_id() != prev_m) {
@@ -2082,8 +2805,8 @@ int main(int argc, char** argv) {
                                         ema_cpu_ms = 0.0f;
                                     }
                                     tel.npu_loaded = engine.is_loaded();
-                                    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
-                                    tel.model = "xdna_omni";
+                                    tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
+                                    tel.model = use_omni_2x ? "xdna_omni_2x" : "xdna_omni";
                                     tel.state = "active";
                                     tel.sr_active = sr_slot.ready != 0;
                                     tel.fg_active = true;
@@ -2112,7 +2835,8 @@ int main(int argc, char** argv) {
                                     tel.state = "error";
                                     tel.last_error = format_npu_error(e);
                                     write_stats(stats_path, tel);
-                                    std::fprintf(stderr, "[ally-fg-npud] XDNA-Omni error (unloaded for recovery): %s\n", tel.last_error.c_str());
+                                    std::fprintf(stderr, "[ally-fg-npud] %s error (unloaded for recovery): %s\n",
+                                                 use_omni_2x ? "XDNA-Omni-2x" : "XDNA-Omni", tel.last_error.c_str());
                                     std::fflush(stderr);
                                 }
                             } else {
@@ -2121,7 +2845,7 @@ int main(int argc, char** argv) {
                                     try {
                                         engine.process_sr_slot(sr_slot, c->conn_id);
                                         sync_loaded_models();
-                                        tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model();
+                                        tel.has_sr_model = engine.has_sr_model() || engine.has_omni_model() || engine.has_omni_2x_model();
                                         tel.sr_active = sr_slot.ready != 0;
                                         if (sr_slot.ready && sr_slot.npu_ms > 0.0f) {
                                             ema_sr_npu_ms = (ema_sr_npu_ms == 0.0f) ? sr_slot.npu_ms : (ema_sr_npu_ms * 0.85f + sr_slot.npu_ms * 0.15f);
@@ -2268,10 +2992,13 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(dropped_id), c->pid, c->app_name.c_str());
                 std::fflush(stderr);
                 clients.erase(clients.begin() + static_cast<ptrdiff_t>(i));
+                touch_guard.restore_if_owner(dropped_id);
                 engine.reset_vfi_ring_if_owner(dropped_id);
                 engine.reset_sr_ring_if_owner(dropped_id);
                 engine.reset_omni_ring_if_owner(dropped_id);
+                engine.reset_omni_2x_ring_if_owner(dropped_id);
                 if (clients.empty()) {
+                    touch_guard.restore_all();
                     engine.reset_ring();
                     reset_telemetry_idle();
                     write_stats(stats_path, tel);
